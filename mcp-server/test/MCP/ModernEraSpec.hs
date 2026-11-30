@@ -111,6 +111,8 @@ modernTools =
         pure (ProcessRPCError (-32002) "Gone")
     , toolHandler "url-elicitation-tool" (Just "Fails with -32042") emptySchema $ \_ ->
         pure (ProcessRPCError (-32042) "Open a URL first")
+    , toolHandler "region-tool" (Just "Mirrors parameters into headers") regionSchema $ \_ ->
+        pure (ProcessSuccess (toolTextResult ["routed"]))
     ]
   where
     emptySchema = InputSchema "object" Nothing Nothing
@@ -129,6 +131,34 @@ modernTools =
                     , isError = Nothing
                     , _meta = Just (Metadata (Map.fromList [("com.example/trace", "abc")]))
                     }
+
+-- | Parameters marked with x-mcp-header, one of them nested, one unreachable.
+regionSchema :: InputSchema
+regionSchema =
+    InputSchema
+        "object"
+        ( Just $
+            Map.fromList
+                [ ("region", object ["type" .= ("string" :: Text), "x-mcp-header" .= ("Region" :: Text)])
+                , ("count", object ["type" .= ("integer" :: Text), "x-mcp-header" .= ("Count" :: Text)])
+                , ("dry", object ["type" .= ("boolean" :: Text), "x-mcp-header" .= ("Dry-Run" :: Text)])
+                ,
+                    ( "opts"
+                    , object
+                        [ "type" .= ("object" :: Text)
+                        , "properties" .= object ["zone" .= object ["type" .= ("string" :: Text), "x-mcp-header" .= ("Zone" :: Text)]]
+                        ]
+                    )
+                ,
+                    ( "list"
+                    , object
+                        [ "type" .= ("array" :: Text)
+                        , "items" .= object ["type" .= ("string" :: Text), "x-mcp-header" .= ("Item" :: Text)]
+                        ]
+                    )
+                ]
+        )
+        (Just ["region"])
 
 -- | The request context as JSON, for the context tool.
 contextMap :: Maybe RequestContext -> Map.Map Text Value
@@ -452,6 +482,11 @@ httpSpec t = describe (transport_name t) $ around (withModern t) $ do
                            , tool "sampling-tool" "Needs sampling" []
                            , tool "legacy-code-tool" "Fails with -32002" []
                            , tool "url-elicitation-tool" "Fails with -32042" []
+                           , object
+                                [ "name" .= ("region-tool" :: Text)
+                                , "description" .= ("Mirrors parameters into headers" :: Text)
+                                , "inputSchema" .= regionSchema
+                                ]
                            ]
                     , "resultType" .= ("complete" :: Text)
                     , "ttlMs" .= (0 :: Int)
@@ -595,6 +630,47 @@ httpSpec t = describe (transport_name t) $ around (withModern t) $ do
                 req = modernReqMeta 25 "tools/list" [] meta
             resp <- postWith env (modernHeaders "tools/list" Nothing) req
             errorCodeOf 400 (num 25) resp `shouldReturn` hEADER_MISMATCH
+
+    describe "Mcp-Param headers (x-mcp-header)" $ do
+        let call i args = modernReq i "tools/call" ["name" .= ("region-tool" :: Text), "arguments" .= object args]
+            hdrs extra = modernHeaders "tools/call" (Just "region-tool") <> extra
+            ok env extra args = do
+                res <- expectResult =<< postWith env (hdrs extra) (call 40 args)
+                field "isError" res `shouldBe` Just (Aeson.Bool False)
+            bad env extra args = do
+                resp <- postWith env (hdrs extra) (call 41 args)
+                errorCodeOf 400 (num 41) resp `shouldReturn` hEADER_MISMATCH
+            region = ["region" .= ("us-west1" :: Text)]
+        it "accepts matching headers" $ \env ->
+            ok
+                env
+                [("Mcp-Param-Region", "us-west1"), ("mcp-param-count", "42.0"), ("Mcp-Param-Dry-Run", "true"), ("Mcp-Param-Zone", "a")]
+                (region <> ["count" .= (42 :: Int), "dry" .= True, "opts" .= object ["zone" .= ("a" :: Text)]])
+        it "decodes a Base64 value" $ \env ->
+            ok env [("Mcp-Param-Region", "=?base64?dXMtd2VzdDE=?=")] region
+        it "rejects a mismatching value" $ \env ->
+            bad env [("Mcp-Param-Region", "eu-west1")] region
+        it "rejects a missing header when the argument is present" $ \env ->
+            bad env [] region
+        it "rejects a header without the argument" $ \env ->
+            bad env [("Mcp-Param-Region", "us-west1"), ("Mcp-Param-Count", "1")] region
+        it "does not expect a header for a null argument" $ \env ->
+            ok env [("Mcp-Param-Region", "us-west1")] (region <> ["count" .= Aeson.Null])
+        it "compares integers numerically and booleans literally" $ \env -> do
+            bad env [("Mcp-Param-Region", "us-west1"), ("Mcp-Param-Count", "43")] (region <> ["count" .= (42 :: Int)])
+            bad env [("Mcp-Param-Region", "us-west1"), ("Mcp-Param-Dry-Run", "True")] (region <> ["dry" .= True])
+        it "rejects invalid Base64 and invalid characters" $ \env -> do
+            bad env [("Mcp-Param-Region", "=?base64?dXMtd2VzdDE?=")] region
+            bad env [("Mcp-Param-Region", "us-west\255")] region
+        it "rejects a header repeated with different values" $ \env ->
+            bad env [("Mcp-Param-Region", "us-west1"), ("Mcp-Param-Region", "eu-west1")] region
+        it "checks nested properties and ignores unreachable annotations" $ \env -> do
+            bad env [("Mcp-Param-Region", "us-west1")] (region <> ["opts" .= object ["zone" .= ("a" :: Text)]])
+            ok env [("Mcp-Param-Region", "us-west1")] (region <> ["list" .= ["x" :: Text]])
+        it "leaves legacy requests alone" $ \env -> do
+            let legacy_hdrs = [("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream"), ("Mcp-Param-Region", "nowhere")]
+            resp <- postWith env legacy_hdrs (toJSON (createCallToolRequest 42 "region-tool" [("region", "us-west1")]))
+            statusOf resp `shouldBe` 200
 
     describe "repeated headers" $ do
         let call_req = modernReq 26 "tools/call" ["name" .= ("echo" :: Text), "arguments" .= object ["message" .= ("x" :: Text)]]

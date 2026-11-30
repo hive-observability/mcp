@@ -93,7 +93,8 @@ Server-to-client requests do not exist in the modern era: a handler that
 returns 'ProcessClientInput' for a modern request ends it with an error
 ('MCP.Server.Modern.clientInputUnsupported'); multi round-trip requests,
 the revision's replacement, are not supported yet.  @Mcp-Param-*@ headers
-are ignored: the library declares no @x-mcp-header@ tool parameters.
+are checked by 'withToolHandlers' for the tools that mark parameters with
+@x-mcp-header@ ('paramHeaderMismatch'), and ignored otherwise.
 
 While a request's handler runs (and the continuation of a
 'ProcessClientInput'), 'getCurrentUser' returns the authenticated user and

@@ -46,6 +46,22 @@ conformanceTools =
         ProcessSuccess (toolTextError "This tool intentionally returns an error for testing")
     , fixture "test_logging_tool" "Would log; this server sends no log notifications" $
         ProcessSuccess (toolTextResult ["Logging tool executed"])
+    , -- Mirrors its region argument into the Mcp-Param-Region header
+      -- (x-mcp-header): the library checks the header against the argument.
+      toolHandler
+        "test_custom_headers"
+        (Just "Mirrors the region argument into a header")
+        ( InputSchema
+            "object"
+            ( Just $
+                Map.fromList
+                    [ ("region", object ["type" .= ("string" :: Text), "x-mcp-header" .= ("Region" :: Text)])
+                    , ("query", object ["type" .= ("string" :: Text)])
+                    ]
+            )
+            (Just ["region"])
+        )
+        (\_ -> pure (ProcessSuccess (toolTextResult ["Headers matched."])))
     , -- Needs the client's sampling capability: -32021 when it is not declared.
       toolHandler "test_missing_capability" (Just "Requires the sampling capability") emptySchema $ \_ ->
         requireClientCapabilities (object ["sampling" .= object []]) $

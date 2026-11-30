@@ -59,6 +59,7 @@ module MCP.Server.Common (
     -- * HTTP header values
     requestHeaderValue,
     decodeHeaderValue,
+    paramHeaderMismatch,
 
     -- * Type families
     MCPHandlerState,
@@ -82,6 +83,7 @@ import Control.Monad.Except
 import Control.Monad.State.Lazy
 import Data.Aeson (Value, fromJSON, object, toJSON)
 import Data.Aeson qualified as Aeson
+import Data.Aeson.Key qualified as Key
 import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString qualified as BS
 import Data.ByteString.Base64 qualified as Base64
@@ -98,7 +100,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import MCP.Protocol
 import MCP.Types
-import Data.Text.Encoding (decodeUtf8', decodeUtf8Lenient)
+import Data.Text.Encoding (decodeUtf8', decodeUtf8Lenient, encodeUtf8)
 import Network.HTTP.Types (HeaderName, RequestHeaders)
 
 {- | Result of processing an MCP request.
@@ -275,6 +277,12 @@ toolHandler name desc input handler =
 
 {- | Create the raw process handlers from a list of tool handlers.
 
+In a modern request on HTTP, a tool whose input schema marks parameters
+with @x-mcp-header@ has its @Mcp-Param-*@ headers checked against the
+call's arguments first ('paramHeaderMismatch'); a mismatch is answered with
+@-32020@ ('hEADER_MISMATCH', HTTP @400@).  Tools without such parameters
+are not affected.
+
 The resulting @tools\/list@ handler lists the tools in the order given
 (a deterministic order, as revision @2026-07-28@ asks).  The @tools\/call@
 handler answers a call to a tool name that is not in the list with JSON-RPC
@@ -332,18 +340,28 @@ withToolHandlers ths ph =
             -- params": the method exists, its argument does not.
             Nothing ->
                 return $ ProcessRPCError iNVALID_PARAMS ("Tool not found: " <> t_name)
-            Just ToolHandler{tool_input = InputSchema{required = required}, tool_handler = handler} ->
-                -- Handle missing arguments
-                case (args, required) of
-                    (_, Nothing) -> handler args
-                    (Nothing, Just req) | not $ null req -> missing_required (Set.fromList req)
-                    (Nothing, Just _) -> handler args
-                    (Just provided, Just req)
-                        | p_keys <- Map.keysSet provided
-                        , missing <- Set.fromList req Set.\\ p_keys
-                        , not (Set.null missing) ->
-                            missing_required missing
-                    (Just _provided, _) -> handler args
+            Just th -> do
+                ctx <- getRequestContext
+                case ctx of
+                    -- Parameters marked with x-mcp-header (2026-07-28, HTTP)
+                    Just RequestContext{request_era = ModernEra, request_http_headers = Just hdrs}
+                        | Just why <- paramHeaderMismatch (tool_input th) args hdrs ->
+                            return $ ProcessRPCError hEADER_MISMATCH ("Header mismatch: " <> why)
+                    _ -> checked th args
+
+    checked :: ToolHandler -> Maybe (Map Text Value) -> MCPServerT (ProcessResult CallToolResult)
+    checked ToolHandler{tool_input = InputSchema{required = required}, tool_handler = handler} args =
+        -- Handle missing arguments
+        case (args, required) of
+            (_, Nothing) -> handler args
+            (Nothing, Just req) | not $ null req -> missing_required (Set.fromList req)
+            (Nothing, Just _) -> handler args
+            (Just provided, Just req)
+                | p_keys <- Map.keysSet provided
+                , missing <- Set.fromList req Set.\\ p_keys
+                , not (Set.null missing) ->
+                    missing_required missing
+            (Just _provided, _) -> handler args
 
 -- | A tool result containing text content.
 toolTextResult :: [Text] -> CallToolResult
@@ -691,6 +709,85 @@ decodeHeaderValue encoded raw0
     raw = BSC.dropWhileEnd isOWS (BSC.dropWhile isOWS raw0)
     isOWS c = c == ' ' || c == '\t'
     allowed c = (c >= 0x20 && c <= 0x7e) || c == 0x09
+
+{- | Check the @Mcp-Param-{Name}@ headers of a @tools\/call@ request of
+revision @2026-07-28@ against the call's arguments, for the parameters the
+tool's input schema marks with @x-mcp-header@, as the Streamable HTTP
+transport requires of a server that declares such parameters.  'Nothing'
+when they match; otherwise what is wrong (answered with @-32020@).
+
+* The annotated parameters are the properties, reachable from the schema
+  root through @properties@ keys only, whose schema has a string
+  @x-mcp-header@ member; its value names the header
+  @Mcp-Param-{value}@ (compared case-insensitively).
+* When the argument at that path is present and not @null@, the header
+  must be present; when it is absent or @null@, the header must be absent
+  too (a header without a body value cannot match it).
+* Header values are decoded as in 'requestHeaderValue': surrounding
+  whitespace removed, invalid characters rejected, the Base64 sentinel form
+  @=?base64?...?=@ decoded, repeated headers with different values
+  rejected.
+* A string argument must equal the header value; an integer (any JSON
+  number) must equal it numerically (@42@ and @42.0@ match); a boolean must
+  be written @true@ or @false@.  Other argument types never match.
+
+'withToolHandlers' calls it for every modern @tools\/call@ on HTTP; an
+application with its own @tools\/call@ handler and annotated tools calls
+it with the request's headers (from 'getRequestContext').  Headers of
+parameters the schema does not annotate are ignored.
+-}
+paramHeaderMismatch :: InputSchema -> Maybe (Map Text Value) -> RequestHeaders -> Maybe Text
+paramHeaderMismatch InputSchema{properties = props} args hdrs =
+    firstJust (map check (annotated [] (maybe KM.empty toObject props)))
+  where
+    toObject :: Map Text Value -> Aeson.Object
+    toObject m = KM.fromList [(Key.fromText k, v) | (k, v) <- Map.toList m]
+
+    annotated :: [Text] -> Aeson.Object -> [(Text, [Text])]
+    annotated path obj =
+        concat
+            [ here ++ nested
+            | (k, Aeson.Object prop) <- KM.toList obj
+            , let p = path ++ [Key.toText k]
+                  here = case KM.lookup "x-mcp-header" prop of
+                    Just (Aeson.String h) -> [(h, p)]
+                    _ -> []
+                  nested = case KM.lookup "properties" prop of
+                    Just (Aeson.Object sub) -> annotated p sub
+                    _ -> []
+            ]
+
+    argsObject = Aeson.Object (maybe KM.empty toObject args)
+
+    valueAt :: [Text] -> Value -> Maybe Value
+    valueAt [] v = Just v
+    valueAt (k : ks) (Aeson.Object o) = KM.lookup (Key.fromText k) o >>= valueAt ks
+    valueAt _ _ = Nothing
+
+    check (header, path) =
+        let header_name = "Mcp-Param-" <> header
+            body = case valueAt path argsObject of
+                Just Aeson.Null -> Nothing
+                other -> other
+         in case (requestHeaderValue True (CI.mk (encodeUtf8 header_name)) hdrs, body) of
+                (Left why, _) -> Just why
+                (Right Nothing, Nothing) -> Nothing
+                (Right Nothing, Just _) -> Just ("required header " <> header_name <> " is missing")
+                (Right (Just _), Nothing) ->
+                    Just (header_name <> " header is present but the argument it mirrors is not")
+                (Right (Just hv), Just bv)
+                    | matches hv bv -> Nothing
+                    | otherwise -> Just (header_name <> " header value '" <> hv <> "' does not match the argument")
+
+    matches hv = \case
+        Aeson.String t -> hv == t
+        Aeson.Bool b -> hv == (if b then "true" else "false")
+        Aeson.Number n -> case Aeson.decodeStrict (encodeUtf8 hv) of
+            Just (Aeson.Number m) -> m == n
+            _ -> False
+        _ -> False
+
+    firstJust = foldr (\x acc -> maybe acc Just x) Nothing
 
 {- | Type family used to configure the handler state threaded through 'MCPServerT'.
 Users must provide a type instance before using the MCP server, e.g.
