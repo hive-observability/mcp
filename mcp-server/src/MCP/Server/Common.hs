@@ -548,19 +548,24 @@ getRequestContext :: MCPServerT (Maybe RequestContext)
 getRequestContext = gets mcp_request_context
 
 {- | Run an action with 'mcp_request_context' set to the given context, and
-clear it ('Nothing') afterwards.  This is what the transports do around
-every handler call; it is exported for applications that call
-'processMethod' directly.
+restore the previous value afterwards.  The transports call it around every
+handler run, with no context set before, so the context is 'Nothing' again
+after each request.  It is exported for applications that call
+'processMethod' directly, also from inside a handler (with 'lift'), where
+the handler's own context is back in effect once the inner call returns.
 
-If the action throws an exception, the state it changed is lost with it
-(that is how t'StateT' over t'IO' behaves), so the caller's state, in which
-the context is not set, stays in effect.
+A handler failure ('Left' in 'MCPServerT', a JSON-RPC error) is part of the
+action's result, so the previous value is restored then too.  If the action
+throws an exception, the state it changed is lost with it (that is how
+t'StateT' over t'IO' behaves), so the caller's state, with its own context,
+stays in effect.
 -}
 withRequestContext :: RequestContext -> StateT MCPServerState IO a -> StateT MCPServerState IO a
 withRequestContext ctx action = do
+    previous <- gets mcp_request_context
     modify $ \st -> st{mcp_request_context = Just ctx}
     res <- action
-    modify $ \st -> st{mcp_request_context = Nothing}
+    modify $ \st -> st{mcp_request_context = previous}
     return res
 
 {- | Type family used to configure the handler state threaded through 'MCPServerT'.

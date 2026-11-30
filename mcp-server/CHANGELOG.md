@@ -29,7 +29,8 @@
   value (client capabilities are unknown there: there are no sessions), the
   stdio transport the version and capabilities of `initialize`. Also new:
   `legacyRequestContext`, `withRequestContext` (for applications that call
-  `processMethod` directly), `MCP.Server.HTTP.Internal.httpRequestContext`,
+  `processMethod` directly; it restores the previous context on exit, so it
+  nests), `MCP.Server.HTTP.Internal.httpRequestContext`,
   and the `MCPServerState` field `mcp_request_context`. The stdio transport
   keeps what `initialize` established in its own loop, not in
   `MCPServerState`.

@@ -31,7 +31,7 @@ import Control.Exception (SomeException, throwIO, try)
 import Control.Monad (forM_)
 import Control.Monad.Except (throwError)
 import Control.Monad.IO.Class (liftIO)
-import Control.Monad.State.Lazy (runStateT)
+import Control.Monad.State.Lazy (lift, runStateT)
 import Data.Aeson (object, toJSON, (.=))
 import Data.Aeson qualified as Aeson
 import Data.ByteString.Char8 qualified as BS
@@ -382,6 +382,36 @@ directSpec = describe "withRequestContext" $ do
             _ -> expectationFailure "expected a server error"
         fmap snd <$> readIORef seen `shouldReturn` [Just ctx]
         mcp_request_context st `shouldBe` Nothing
+
+    it "restores the outer context when nested inside a handler" $ do
+        seen <- newIORef []
+        let inner = legacyRequestContext{request_protocol_version = Just "inner"}
+            nesting =
+                processHandlers
+                    { callToolHandler = Just $ \(CallToolParams t_name _) -> case t_name of
+                        "nesting-tool" -> do
+                            observe seen
+                            _ <- lift $ withRequestContext inner (call "context-tool")
+                            observe seen
+                            pure $ ProcessSuccess $ toolTextResult ["ok"]
+                        _ -> do
+                            observe seen
+                            pure $ ProcessSuccess $ toolTextResult ["ok"]
+                    }
+        (_, st) <- runStateT (withRequestContext ctx (call "nesting-tool")) (stateWith nesting)
+        fmap snd <$> readIORef seen `shouldReturn` [Just ctx, Just inner, Just ctx]
+        mcp_request_context st `shouldBe` Nothing
+
+    it "restores the outer context after a failing nested call" $ do
+        seen <- newIORef []
+        let inner = legacyRequestContext{request_protocol_version = Just "inner"}
+            outer_st = (contextState seen){mcp_request_context = Just ctx}
+        (res, st) <- runStateT (withRequestContext inner (call "context-error-tool")) outer_st
+        case res of
+            ProcessServerError _ -> pure ()
+            _ -> expectationFailure "expected a server error"
+        fmap snd <$> readIORef seen `shouldReturn` [Just inner]
+        mcp_request_context st `shouldBe` Just ctx
 
     it "is Nothing when processMethod is called without a context" $ do
         seen <- newIORef []
