@@ -120,30 +120,13 @@ serveStdio h_in h_out initial_state = do
                             writeIORef state_ref new_st
 
                             -- Handle ProcessClientInput by synchronous read/write
-                            final_res <- resolveClientInput state_ref res
+                            resolved <- resolveClientInput state_ref res
 
                             -- Convert result to response message
-                            case final_res of
-                                ProcessServerError err ->
-                                    writeMsg $
-                                        ErrorMessage $
-                                            JSONRPCError rPC_VERSION req_id $
-                                                JSONRPCErrorInfo iNTERNAL_ERROR err Nothing
-                                ProcessRPCError rpc_code rpc_msg ->
-                                    writeMsg $
-                                        ErrorMessage $
-                                            JSONRPCError rPC_VERSION req_id $
-                                                JSONRPCErrorInfo rpc_code rpc_msg Nothing
-                                ProcessSuccess response ->
-                                    writeMsg $
-                                        ResponseMessage $
-                                            JSONRPCResponse rPC_VERSION req_id (recurReplaceMeta response)
-                                ProcessClientInput{} ->
-                                    -- Should not happen after resolveClientInput
-                                    writeMsg $
-                                        ErrorMessage $
-                                            JSONRPCError rPC_VERSION req_id $
-                                                JSONRPCErrorInfo iNTERNAL_ERROR "Unresolved client input" Nothing
+                            case resolved of
+                                Left err_info ->
+                                    writeMsg $ ErrorMessage $ JSONRPCError rPC_VERSION req_id err_info
+                                Right final_res -> writeResult req_id final_res
 
                             -- Finalize handler state
                             st <- readIORef state_ref
@@ -153,9 +136,39 @@ serveStdio h_in h_out initial_state = do
                                     h_st' <- finalizer (mcp_handler_state st)
                                     writeIORef state_ref st{mcp_handler_state = h_st'}
 
+    -- | Write the final result of a request.
+    writeResult :: RequestId -> ProcessResult Aeson.Value -> IO ()
+    writeResult req_id = \case
+        ProcessServerError err ->
+            writeMsg $
+                ErrorMessage $
+                    JSONRPCError rPC_VERSION req_id $
+                        JSONRPCErrorInfo iNTERNAL_ERROR err Nothing
+        ProcessRPCError rpc_code rpc_msg ->
+            writeMsg $
+                ErrorMessage $
+                    JSONRPCError rPC_VERSION req_id $
+                        JSONRPCErrorInfo rpc_code rpc_msg Nothing
+        ProcessSuccess response ->
+            writeMsg $
+                ResponseMessage $
+                    JSONRPCResponse rPC_VERSION req_id (recurReplaceMeta response)
+        ProcessClientInput{} ->
+            -- Should not happen after resolveClientInput
+            writeMsg $
+                ErrorMessage $
+                    JSONRPCError rPC_VERSION req_id $
+                        JSONRPCErrorInfo iNTERNAL_ERROR "Unresolved client input" Nothing
+
     -- \| Resolve ProcessClientInput by writing a request to the client and
     -- reading the response synchronously from stdin.
-    resolveClientInput :: IORef MCPServerState -> ProcessResult Aeson.Value -> IO (ProcessResult Aeson.Value)
+    --
+    -- A client error answer ends the request with 'clientInputErrorInfo'
+    -- (@Left@), as on the HTTP transports.
+    resolveClientInput ::
+        IORef MCPServerState ->
+        ProcessResult Aeson.Value ->
+        IO (Either JSONRPCErrorInfo (ProcessResult Aeson.Value))
     resolveClientInput state_ref = \case
         ProcessClientInput ci_mthd ci_params ci_cont -> do
             -- Assign a request ID
@@ -177,13 +190,13 @@ serveStdio h_in h_out initial_state = do
                     (cont_result, new_st) <- runStateT (runExceptT $ ci_cont result) cur_st
                     writeIORef state_ref new_st
                     case cont_result of
-                        Left err -> return $ ProcessServerError err
+                        Left err -> return $ Right $ ProcessServerError err
                         Right next_res -> resolveClientInput state_ref next_res
-                Right (ErrorMessage (JSONRPCError _ _ (JSONRPCErrorInfo _ err_msg _))) ->
-                    return $ ProcessServerError err_msg
+                Right (ErrorMessage (JSONRPCError _ _ err_info)) ->
+                    return $ Left $ clientInputErrorInfo ci_mthd err_info
                 _ ->
-                    return $ ProcessServerError "Expected response to client input request"
-        other -> return other
+                    return $ Right $ ProcessServerError "Expected response to client input request"
+        other -> return (Right other)
 
     writeMsg :: JSONRPCMessage -> IO ()
     writeMsg msg = do

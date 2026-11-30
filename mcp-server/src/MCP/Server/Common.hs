@@ -48,6 +48,7 @@ module MCP.Server.Common (
 
     -- * Core processing (transport-agnostic)
     processMethod,
+    clientInputErrorInfo,
     recurReplaceMeta,
     isValidRequestId,
 
@@ -412,8 +413,10 @@ data MCPServerState = MCPServerState
     -- ^ Client's declared capabilities
     , mcp_log_level :: Maybe LoggingLevel
     -- ^ Log level
-    , mcp_pending_responses :: IntMap (MVar Aeson.Value)
-    -- ^ Pending responses from the client
+    , mcp_pending_responses :: IntMap (MVar (Either JSONRPCErrorInfo Aeson.Value))
+    -- ^ Server-to-client requests (see 'ProcessClientInput') waiting for the
+    -- client's answer on the HTTP transports, by request id: 'Right' with the
+    -- client's result, or 'Left' with the error the client answered with
     , mcp_pending_responses_next :: Int
     -- ^ Next pending response ID
     , mcp_server_capabilities :: ServerCapabilities
@@ -457,6 +460,27 @@ replaceMeta (Aeson.Object obj)
     | Just (Aeson.Object meta) <- KM.lookup "_meta" obj =
         Aeson.Object $ KM.delete "_meta" obj `KM.union` meta
 replaceMeta v = v
+
+{- | The error a request ends with when the client answers the request's
+server-to-client request ('ProcessClientInput') with a JSON-RPC error, for
+example because the user declined a sampling request.
+
+The code is @-32603@ ('iNTERNAL_ERROR'): the server could not complete the
+request.  The message names the server-to-client method and carries the
+client's message; @data@ holds the client's error object unchanged.  Both
+the HTTP and the stdio transport answer this way.
+-}
+clientInputErrorInfo ::
+    -- | Method of the server-to-client request, e.g. @sampling\/createMessage@
+    Text ->
+    -- | The error the client answered with
+    JSONRPCErrorInfo ->
+    JSONRPCErrorInfo
+clientInputErrorInfo ci_mthd client_err@(JSONRPCErrorInfo _ client_msg _) =
+    JSONRPCErrorInfo
+        iNTERNAL_ERROR
+        ("Client answered " <> ci_mthd <> " with an error: " <> client_msg)
+        (Just (toJSON client_err))
 
 -- | Check if a RequestId is valid according to JSON-RPC 2.0 spec.
 isValidRequestId :: RequestId -> Bool
