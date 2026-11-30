@@ -333,7 +333,7 @@ loggingSpec = describe "Logging" $ do
             sendMsg h_write (toJSON $ createSetLevelRequest 2 Debug)
             resp <- recvResponse h_read
             let JSONRPCResponse _ _ res_val = resp
-            res_val `shouldBe` Aeson.Null
+            res_val `shouldBe` Aeson.object []
 
 errorSpec :: Spec
 errorSpec = describe "Error Handling" $ do

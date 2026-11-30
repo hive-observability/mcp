@@ -77,6 +77,7 @@ module MCP.Server.Common (
     processMethod,
     clientInputErrorInfo,
     recurReplaceMeta,
+    legacyResultValue,
     isValidRequestId,
 
     -- * Re-exports
@@ -294,7 +295,9 @@ call's arguments first ('paramHeaderMismatch'); a mismatch is answered with
 are not affected.
 
 The resulting @tools\/list@ handler lists the tools in the order given
-(a deterministic order, as revision @2026-07-28@ asks).  The @tools\/call@
+(a deterministic order, as revision @2026-07-28@ asks), all on one page; as
+it never issues a cursor, a request with a @cursor@ gets @-32602@ (invalid
+params), the code both revisions use for an invalid cursor.  The @tools\/call@
 handler answers a call to a tool name that is not in the list with JSON-RPC
 error @-32602@ ('iNVALID_PARAMS'), as both revisions do.  A call that omits
 arguments listed as @required@ in the tool's input schema is answered
@@ -324,7 +327,11 @@ withToolHandlers ths ph =
             , annotations = tool_annotations
             , _meta = tool_meta
             }
-    list_handler = const $ do
+    -- The list is never paginated, so no cursor is ever issued: any cursor
+    -- a client sends is invalid.
+    list_handler ListToolsParams{cursor = Just _} =
+        return $ ProcessRPCError iNVALID_PARAMS "Invalid cursor: this server does not paginate tools/list"
+    list_handler _ =
         return $
             ProcessSuccess $
                 ListToolsResult
@@ -1018,6 +1025,15 @@ this from its first version, and the legacy output is kept byte for byte.
 Results of modern-era requests are not flattened: they carry @_meta@ as
 @_meta@ (see "MCP.Server.Modern").
 -}
+
+{- | A JSON-RPC result must be an object: the transports send a legacy
+handler's @null@ result as @{}@ (some clients, e.g. those built on the
+TypeScript SDK, drop a response whose result is @null@).  Every other
+value is kept.
+-}
+legacyResultValue :: Aeson.Value -> Aeson.Value
+legacyResultValue Aeson.Null = object []
+legacyResultValue v = recurReplaceMeta v
 recurReplaceMeta :: Aeson.Value -> Aeson.Value
 recurReplaceMeta (Aeson.Array arr) =
     Aeson.Array $ fmap recurReplaceMeta arr
@@ -1295,7 +1311,7 @@ builtinMethod = \case
         Aeson.Error e -> invalid_params e
         Aeson.Success (SetLevelParams{level = level}) -> do
             modify $ \s -> s{mcp_log_level = Just level}
-            return $ ProcessSuccess Aeson.Null
+            return $ ProcessSuccess (object [])
 
     initialize p = case fromJSON @InitializeParams p of
         Aeson.Error e -> invalid_params e

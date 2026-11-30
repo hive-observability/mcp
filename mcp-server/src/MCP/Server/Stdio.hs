@@ -242,7 +242,7 @@ serveStdio h_in h_out initial_state = do
         ProcessSuccess response ->
             writeMsg $
                 ResponseMessage $
-                    JSONRPCResponse rPC_VERSION req_id (recurReplaceMeta response)
+                    JSONRPCResponse rPC_VERSION req_id (legacyResultValue response)
         ProcessClientInput{} ->
             -- Should not happen after resolveClientInput
             writeMsg $

@@ -322,8 +322,10 @@ established).  The method set of the modern era is decided here, before
   its own for the method, e.g. for extension methods; never gated on
   initialization), with the
   result post-processed by 'modernResultValue' and errors by
-  'modernErrorInfo'.  A 'ProcessClientInput' ends the request with
-  'clientInputUnsupported'.
+  'modernErrorInfo'.  A result that is neither an object nor @null@ (e.g. an
+  array returned by the 'fallbackHandler') ends the request with @-32603@,
+  since every result of the revision is an object with a @resultType@.  A
+  'ProcessClientInput' ends the request with 'clientInputUnsupported'.
 -}
 runModernRequest :: Text -> Aeson.Value -> StateT MCPServerState IO ModernOutcome
 runModernRequest mthd params
@@ -346,7 +348,15 @@ runModernRequest mthd params
         err_data <- takeErrorData res
         st <- get
         ModernReply <$> case res of
-            ProcessSuccess v -> return $ Right $ modernResultValue st mthd v
+            ProcessSuccess v
+                | isResultShape v -> return $ Right $ modernResultValue st mthd v
+                | otherwise ->
+                    return $
+                        Left $
+                            JSONRPCErrorInfo
+                                iNTERNAL_ERROR
+                                "The handler's result is not a JSON object, which a 2026-07-28 result must be"
+                                Nothing
             ProcessRPCError code msg ->
                 return $ Left $ modernErrorInfo $ JSONRPCErrorInfo code msg err_data
             ProcessServerError err ->
@@ -356,6 +366,10 @@ runModernRequest mthd params
                 return (Left err)
   where
     methodNotFound = JSONRPCErrorInfo mETHOD_NOT_FOUND "Method not found" Nothing
+    isResultShape = \case
+        Aeson.Object _ -> True
+        Aeson.Null -> True
+        _ -> False
 
 {- | The answer to @server\/discover@: 'sUPPORTED_PROTOCOL_VERSIONS' (the
 stateless revision first, then the session-based one, negotiated with

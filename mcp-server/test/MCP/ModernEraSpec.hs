@@ -219,6 +219,8 @@ modernHandlers =
                             , "ttlMs" .= (60000 :: Int)
                             , "cacheScope" .= ("public" :: Text)
                             ]
+        "custom/null" -> pure (Just (ProcessSuccess Aeson.Null))
+        "custom/array" -> pure (Just (ProcessSuccess (toJSON [1 :: Int, 2])))
         "declines/after-check" -> do
             _ <- requireClientCapabilities (object ["sampling" .= object []]) (pure (ProcessSuccess Aeson.Null))
             pure Nothing
@@ -839,6 +841,29 @@ httpSpec t = describe (transport_name t) $ around (withModern t) $ do
             KM.lookup "data" e `shouldBe` Just (object ["requiredCapabilities" .= object ["sampling" .= object []]])
             res <- expectResult =<< postModern env (modernReqMeta 65 "tools/call" ["name" .= ("sampling-tool" :: Text)] (metaWith (object ["sampling" .= object []])))
             field "isError" res `shouldBe` Just (Aeson.Bool False)
+
+    describe "result shapes and cursors" $ do
+        let legacy_hdrs = [("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream")]
+            legacyResult env v = do
+                resp <- postWith env legacy_hdrs v
+                statusOf resp `shouldBe` 200
+                case sseMessages resp of
+                    [m] -> pure m
+                    other -> fail ("expected one SSE message, got " <> show other)
+        it "answers a legacy logging/setLevel with {}" $ \env -> do
+            m <- legacyResult env (toJSON (createSetLevelRequest 80 Info))
+            field "result" m `shouldBe` Just (object [])
+        it "sends a legacy null result as {}" $ \env -> do
+            m <- legacyResult env (rawReq 81 "custom/null" (object []))
+            field "result" m `shouldBe` Just (object [])
+        it "answers a modern result that is not an object with -32603" $ \env -> do
+            resp <- postModern env (modernReq 82 "custom/array" [])
+            errorCodeOf 200 (num 82) resp `shouldReturn` iNTERNAL_ERROR
+        it "answers a cursor for tools/list with -32602 in both eras" $ \env -> do
+            resp <- postModern env (modernReq 83 "tools/list" ["cursor" .= ("page-2" :: Text)])
+            errorCodeOf 200 (num 83) resp `shouldReturn` iNVALID_PARAMS
+            m <- legacyResult env (rawReq 84 "tools/list" (object ["cursor" .= ("page-2" :: Text)]))
+            (field "error" m >>= field "code") `shouldBe` Just (num iNVALID_PARAMS)
 
     describe "error data" $ do
         it "does not attach data to a different error" $ \env -> do

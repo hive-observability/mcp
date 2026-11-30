@@ -673,7 +673,7 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
             return $
                 flip EventYield EventStop $
                     ResponseMessage $
-                        JSONRPCResponse rPC_VERSION req_id (recurReplaceMeta $ toJSON response)
+                        JSONRPCResponse rPC_VERSION req_id (legacyResultValue $ toJSON response)
         -- The pending entry is registered when the stream reaches this point
         -- and removed when the client's answer arrives, when the rest of the
         -- stream ends, or when the serving thread receives an exception. A
