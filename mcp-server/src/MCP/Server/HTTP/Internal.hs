@@ -21,26 +21,73 @@ a t'MCPHTTPRequest' (method, headers, body) and runs the core,
 status, headers and body.  The core is pure with respect to HTTP framing,
 so it can be tested and reused without Servant.
 
-The core implements the Streamable HTTP transport of MCP revision
-@2025-06-18@:
+The core implements the Streamable HTTP transport of two MCP revisions on
+the same endpoint, and decides per request which one a request belongs to
+(its t'ProtocolEra', see "MCP.Server.Modern"): a request whose
+@params._meta@ names a protocol version, whose method is
+@server\/discover@, or whose @MCP-Protocol-Version@ header names a
+revision of 'sUPPORTED_MODERN_PROTOCOL_VERSIONS' is served statelessly by
+revision @2026-07-28@ (the 'ModernEra'); every other request by the
+session-based revision @2025-06-18@ (the 'LegacyEra').
 
-* @POST@ with a JSON-RPC request: @200@, @Content-Type: text\/event-stream@,
-  an SSE stream carrying the response (preceded by any server-to-client
-  request a handler makes through 'ProcessClientInput').  Requests are not
-  gated on @initialize@ (there are no sessions to tie it to).
-* @POST@ with a JSON-RPC notification, or with a response or error that
-  answers a pending server-to-client request: @202 Accepted@, no body.  A
-  response or error that no request waits for: @400@ with JSON-RPC error
-  @-32600@ and no id.
+For every message:
+
+* An @Origin@ header rejected by 'mcp_origin_validator': @403@, no body.
+* Any method but @POST@: @405@ with @Allow: POST@ (no standalone SSE stream
+  is offered on @GET@, and there are no sessions to @DELETE@).
+* A @Content-Type@ other than @application\/json@: @415@.
 * A body that is not JSON: @400@ with JSON-RPC error @-32700@; JSON that is
   not a single JSON-RPC message, any message with a @jsonrpc@ version other
   than @2.0@, or a request with an invalid @id@: @400@ with JSON-RPC error
   @-32600@.
-* A @Content-Type@ other than @application\/json@: @415@.  An @Accept@
-  header that excludes @text\/event-stream@ on a request: @406@.
-* Any method but @POST@: @405@ with @Allow: POST@ (no standalone SSE stream
-  is offered on @GET@).
-* An @Origin@ header rejected by 'mcp_origin_validator': @403@, no body.
+* A notification: @202 Accepted@, no body (in both eras; revision
+  @2026-07-28@ defines no client notifications on HTTP and no header rules
+  for them).
+
+Legacy era (@2025-06-18@):
+
+* A request: @200@, @Content-Type: text\/event-stream@, an SSE stream
+  carrying the response (preceded by any server-to-client request a handler
+  makes through 'ProcessClientInput').  Requests are not gated on
+  @initialize@ (there are no sessions to tie it to).  An @Accept@ header
+  that excludes @text\/event-stream@: @406@.
+* A response or error that answers a pending server-to-client request:
+  @202 Accepted@, no body.  One that no request waits for: @400@ with
+  JSON-RPC error @-32600@ and no id.
+* An @MCP-Protocol-Version@ header that names no revision in
+  'sUPPORTED_LEGACY_PROTOCOL_VERSIONS': @400@ with JSON-RPC error @-32600@
+  (data: @supported@, @requested@).  Without the header the request is
+  served as before.
+
+Modern era (@2026-07-28@), checked in this order:
+
+1. A request id of @null@: @400@, @-32600@.
+2. @params._meta@ without @io.modelcontextprotocol\/protocolVersion@ (a
+   string) or @io.modelcontextprotocol\/clientCapabilities@ (an object), or
+   with a malformed @io.modelcontextprotocol\/logLevel@: @400@, @-32602@.
+3. The request headers ('modernHeaderMismatch'): @MCP-Protocol-Version@ must
+   equal the @_meta@ version, @Mcp-Method@ the JSON-RPC method, and, for
+   @tools\/call@, @prompts\/get@ and @resources\/read@, @Mcp-Name@ the
+   tool or prompt name or resource URI (decoded first when it is written as
+   @=?base64?...?=@).  Missing, mismatched or malformed: @400@, @-32020@.
+4. A protocol version this server does not implement: @400@, @-32022@ with
+   @data.supported@ and @data.requested@.
+5. An @Accept@ header that excludes @application\/json@ (for
+   @subscriptions\/listen@: @text\/event-stream@): @406@.
+6. The request is processed ('runModernRequest') and answered with a single
+   JSON-RPC response, @Content-Type: application\/json@: @200@ for a result
+   and for most errors, @404@ for @-32601@ (method not found; this includes
+   the methods the revision removed, such as @initialize@ and @ping@),
+   @400@ for @-32020@, @-32021@ and @-32022@.  An accepted
+   @subscriptions\/listen@ is answered with an SSE stream instead: the
+   acknowledgement, then an SSE comment every 15 seconds to keep the
+   connection open, until the client closes it.
+
+Server-to-client requests do not exist in the modern era: a handler that
+returns 'ProcessClientInput' for a modern request ends it with an error
+('MCP.Server.Modern.clientInputUnsupported'); multi round-trip requests,
+the revision's replacement, are not supported yet.  @Mcp-Param-*@ headers
+are ignored: the library declares no @x-mcp-header@ tool parameters.
 
 While a request's handler runs (and the continuation of a
 'ProcessClientInput'), 'getCurrentUser' returns the authenticated user and
@@ -57,6 +104,8 @@ module MCP.Server.HTTP.Internal (
     -- * Core request handler
     handleMCPHTTPRequest,
     httpRequestContext,
+    modernHeaderMismatch,
+    decodeHeaderValue,
 
     -- * WAI glue
     mcpHTTPApplication,
@@ -68,6 +117,8 @@ module MCP.Server.HTTP.Internal (
     JSONRPCEvent,
 ) where
 
+import Control.Applicative ((<|>))
+import Control.Concurrent (threadDelay)
 import Control.Concurrent.MVar
 import Control.Exception (finally, mask, uninterruptibleMask_)
 import Control.Monad (when)
@@ -75,15 +126,21 @@ import Control.Monad.Except
 import Control.Monad.State.Lazy
 import Data.Aeson (encode, object, toJSON, (.=))
 import Data.Aeson qualified as Aeson
+import Data.Aeson.KeyMap qualified as KM
+import Data.ByteString qualified as BS
+import Data.ByteString.Base64 qualified as Base64
 import Data.ByteString.Builder qualified as BB
+import Data.ByteString.Char8 qualified as BSC
 import Data.ByteString.Lazy.Char8 qualified as BSL
 import Data.IntMap qualified as IM
 import Data.Maybe (fromMaybe, isJust)
 import Data.Proxy (Proxy (..))
+import Data.String (fromString)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8', encodeUtf8)
 import MCP.Server.Common
+import MCP.Server.Modern
 import Network.HTTP.Media ((//))
 import Network.HTTP.Media qualified as Media
 import Network.HTTP.Types (
@@ -169,7 +226,8 @@ data MCPHTTPResponse = MCPHTTPResponse
 data MCPHTTPBody
     = -- | No body (e.g. @202@, @405@)
       MCPHTTPBodyEmpty
-    | -- | A fixed body (e.g. a JSON-RPC error on @400@)
+    | -- | A fixed body (e.g. a JSON-RPC error on @400@, or a JSON-RPC
+      -- response to a modern request)
       MCPHTTPBodyBytes BSL.ByteString
     | -- | An SSE stream of JSON-RPC messages, each rendered by 'renderSSEEvent'
       MCPHTTPBodySSE MCPEventStream
@@ -185,6 +243,11 @@ data MCPEventStream
       EventStop
     | -- | Send a message, then continue
       EventYield JSONRPCMessage MCPEventStream
+    | {- | Send an SSE comment (@: keep-alive@), which carries no event, then
+      continue.  Keeps a long-lived stream open through intermediaries and
+      lets the server notice a client that went away (the write fails).
+      -}
+      EventKeepAlive MCPEventStream
     | -- | Run an action (e.g. wait for the client's answer), then continue
       EventAwait (IO MCPEventStream)
     | {- | Run an action that acquires something (e.g. registers a pending
@@ -259,6 +322,10 @@ mcpHTTPResponseToWai MCPHTTPResponse{..} =
                         write (BB.lazyByteString (renderSSEEvent msg))
                         flush
                         loop rest
+                    loop (EventKeepAlive rest) = do
+                        write (BB.byteString ": keep-alive\n\n")
+                        flush
+                        loop rest
                  in loop stream
 
 -- ---------------------------------------------------------------------------
@@ -269,19 +336,24 @@ mcpHTTPResponseToWai MCPHTTPResponse{..} =
 body for one request to the MCP endpoint.
 
 Checks, in this order: @Origin@ ('mcp_origin_validator', @403@), method
-(@405@), @Content-Type@ (@415@), body (@400@), and for requests @Accept@
-(@406@).  The body is read only after the first three checks have passed.
-A notification is answered with @202@.  A response or error that matches a
-pending server-to-client request (see 'ProcessClientInput') is answered with
-@202@ and wakes the stream waiting for it; with an error, that stream ends
-with 'clientInputErrorInfo' for the original request.  A request is processed with 'processMethod' and
-answered with an SSE stream.  Authentication is not part of the core; the
-authenticated transport checks it before calling here.
+(@405@), @Content-Type@ (@415@), body (@400@); then the checks of the
+request's era (see the module documentation).  The body is read only after
+the first three checks have passed.  A notification is answered with @202@.
+A response or error that matches a pending server-to-client request (see
+'ProcessClientInput') is answered with @202@ and wakes the stream waiting
+for it; with an error, that stream ends with 'clientInputErrorInfo' for the
+original request.  A legacy request is processed with 'processMethod' and
+answered with an SSE stream; a modern one with 'runModernRequest' and a
+JSON response.  Authentication is not part of the core; the authenticated
+transport checks it before calling here, so it comes before every era
+decision.
 
 The HTTP transports have no sessions, so requests are not gated on
 'mcp_server_initialized': a request is processed whether or not any client
-has sent @initialize@ (see 'processMethod').  The flag is still set by
-@initialize@ and still decides when @mcp_handler_init@ runs.
+has sent @initialize@ (see 'processMethod').  The flag is still set by a
+legacy @initialize@ and still decides when @mcp_handler_init@ runs; modern
+requests neither read nor change it, nor run @mcp_handler_init@.
+@mcp_handler_finalize@ runs after every request of either era.
 -}
 handleMCPHTTPRequest ::
     MVar MCPServerState ->
@@ -334,9 +406,9 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
         case lookup hContentType mcp_http_headers of
             Nothing -> False
             Just ct -> isJust (Media.matchContent ["application" // "json"] ct)
-    acceptsEventStream =
+    accepts media_type =
         isJust $
-            Media.matchAccept ["text" // "event-stream"] $
+            Media.matchAccept [media_type] $
                 fromMaybe "*/*" (lookup hAccept mcp_http_headers)
 
     logDebug :: BSL.ByteString -> BSL.ByteString -> IO ()
@@ -346,19 +418,59 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
             Just level | level >= Debug -> BSL.putStrLn (prefix <> body)
             _ -> return ()
 
+    -- The MCP-Protocol-Version header, as sent (without surrounding
+    -- whitespace), when it is valid UTF-8.
+    versionHeader :: Maybe Text
+    versionHeader =
+        lookup "MCP-Protocol-Version" mcp_http_headers
+            >>= either (const Nothing) Just . decodeUtf8' . trimOWS
+
+    -- A message is modern when its body says so (requestEra), or when the
+    -- MCP-Protocol-Version header names a modern revision: such a request
+    -- without _meta is a malformed modern request, not a legacy one.
+    httpEra :: Text -> Aeson.Value -> ProtocolEra
+    httpEra mthd params
+        | requestEra mthd params == ModernEra = ModernEra
+        | maybe False isModernProtocolVersion versionHeader = ModernEra
+        | otherwise = LegacyEra
+
+    -- 2025-06-18: a request with an unsupported MCP-Protocol-Version header
+    -- is answered with 400; without the header it is served as before.
+    legacyVersionError :: Maybe RequestId -> Maybe MCPHTTPResponse
+    legacyVersionError mb_id = case lookup "MCP-Protocol-Version" mcp_http_headers of
+        Nothing -> Nothing
+        Just raw
+            | Just v <- versionHeader, v `elem` sUPPORTED_LEGACY_PROTOCOL_VERSIONS -> Nothing
+            | otherwise ->
+                Just $
+                    jsonError status400 (fromMaybe (RequestId Aeson.Null) mb_id) $
+                        JSONRPCErrorInfo
+                            iNVALID_REQUEST
+                            "Bad Request: unsupported MCP-Protocol-Version header"
+                            ( Just $
+                                object
+                                    [ "supported" .= sUPPORTED_LEGACY_PROTOCOL_VERSIONS
+                                    , "requested" .= either (const (T.pack (show raw))) (\t -> t) (decodeUtf8' raw)
+                                    ]
+                            )
+
     handleMessage :: JSONRPCMessage -> IO MCPHTTPResponse
     handleMessage = \case
         -- Notifications are accepted and not processed further.
-        NotificationMessage (JSONRPCNotification jsonrpc _ _)
+        NotificationMessage (JSONRPCNotification jsonrpc mthd params)
             | jsonrpc /= rPC_VERSION -> return invalidVersion
+            | httpEra mthd params == ModernEra -> return accepted
+            | Just err <- legacyVersionError Nothing -> return err
             | otherwise -> return accepted
         -- A client's answer to a server-to-client request, a result or an
         -- error, wakes the request waiting for it.
         ResponseMessage (JSONRPCResponse jsonrpc answer_id result)
             | jsonrpc /= rPC_VERSION -> return invalidVersion
+            | Just err <- legacyVersionError Nothing -> return err
             | otherwise -> deliverAnswer answer_id (Right result)
         ErrorMessage (JSONRPCError jsonrpc answer_id err_info)
             | jsonrpc /= rPC_VERSION -> return invalidVersion
+            | Just err <- legacyVersionError Nothing -> return err
             | otherwise -> deliverAnswer answer_id (Left err_info)
         RequestMessage (JSONRPCRequest jsonrpc req_id method params)
             | jsonrpc /= rPC_VERSION ->
@@ -373,7 +485,9 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
                         iNVALID_REQUEST
                         "Invalid request ID, must be string, number, or null"
                         Nothing
-            | not acceptsEventStream -> return (emptyResponse status406 [])
+            | httpEra method params == ModernEra -> handleModernRequest req_id method params
+            | Just err <- legacyVersionError (Just req_id) -> return err
+            | not (accepts ("text" // "event-stream")) -> return (emptyResponse status406 [])
             | otherwise -> do
                 stream <- processRequest req_id method params
                 return $
@@ -416,6 +530,61 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
     unexpectedAnswer =
         badRequest iNVALID_REQUEST "Server received unexpected response" Nothing
 
+    -- -----------------------------------------------------------------------
+    -- Modern era (2026-07-28)
+    -- -----------------------------------------------------------------------
+
+    handleModernRequest :: RequestId -> Text -> Aeson.Value -> IO MCPHTTPResponse
+    handleModernRequest req_id@(RequestId raw_id) method params
+        | raw_id == Aeson.Null =
+            return $
+                badRequest iNVALID_REQUEST "Invalid request ID, must be a string or a number" Nothing
+        | otherwise = case parseRequestMeta params of
+            Left err ->
+                return $
+                    jsonError status400 req_id $
+                        JSONRPCErrorInfo iNVALID_PARAMS ("Invalid params: " <> err) Nothing
+            Right meta
+                | Just msg <- modernHeaderMismatch mcp_http_headers meta method params ->
+                    return $ jsonError status400 req_id $ JSONRPCErrorInfo hEADER_MISMATCH msg Nothing
+                | Just err <- unsupportedVersionError meta ->
+                    return $ jsonError status400 req_id err
+                | not (accepts required_media) -> return (emptyResponse status406 [])
+                | otherwise -> do
+                    outcome <-
+                        runHandler (modernRequestContext meta (Just mcp_http_headers)) $
+                            runModernRequest method params
+                    logDebug ("[response] " <> BSL.fromStrict (encodeUtf8 method) <> " -> ") $
+                        case outcome of
+                            ModernReply (Right v) -> encode v
+                            ModernReply (Left e) -> encode e
+                            ModernListen -> "subscription"
+                    finalize
+                    return $ case outcome of
+                        ModernReply (Right v) ->
+                            jsonResponse status200 $
+                                ResponseMessage (JSONRPCResponse rPC_VERSION req_id v)
+                        ModernReply (Left err) -> jsonError (modernErrorStatus err) req_id err
+                        ModernListen ->
+                            MCPHTTPResponse
+                                { mcp_http_status = status200
+                                , mcp_http_response_headers =
+                                    [ (hContentType, "text/event-stream")
+                                    , ("X-Accel-Buffering", "no")
+                                    ]
+                                , mcp_http_response_body =
+                                    MCPHTTPBodySSE $
+                                        EventYield (subscriptionAcknowledgement req_id) keepAlive
+                                }
+      where
+        required_media
+            | method == "subscriptions/listen" = "text" // "event-stream"
+            | otherwise = "application" // "json"
+
+    -- -----------------------------------------------------------------------
+    -- Legacy era (2025-06-18)
+    -- -----------------------------------------------------------------------
+
     processRequest :: RequestId -> Text -> Aeson.Value -> IO MCPEventStream
     processRequest req_id method params = do
         server_initialized <- mcp_server_initialized <$> readMVar state_var
@@ -446,9 +615,9 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
         -- client of the process, so it says nothing about the client sending
         -- this request. Requests are processed as if initialized (see
         -- processMethod).
-        res <-
-            modifyMVar state_var $
-                runWithCurrentUser (processMethod True method params)
+        (res, err_data) <-
+            runHandler legacy_context $
+                (,) <$> processMethod True method params <*> takeErrorData
 
         -- Log the response if debug level
         logDebug ("[response] " <> BSL.fromStrict (encodeUtf8 method) <> " -> ") $
@@ -459,27 +628,18 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
                 ProcessClientInput{} -> "client-input"
 
         -- Get the stream to return
-        stream <- resultStream req_id res
+        stream <- resultStream req_id res err_data
 
-        -- Finalize handler state after use
-        modifyMVar_ state_var $
-            \st@MCPServerState
-                { mcp_handler_state = handler_st
-                , mcp_handler_finalize = mb_finalizer
-                } -> do
-                    case mb_finalizer of
-                        Nothing -> return st
-                        Just handler_finalize -> do
-                            handler_st' <- handler_finalize handler_st
-                            return st{mcp_handler_state = handler_st'}
+        finalize
         return stream
 
-    resultStream :: RequestId -> ProcessResult Aeson.Value -> IO MCPEventStream
-    resultStream req_id = \case
+    resultStream ::
+        RequestId -> ProcessResult Aeson.Value -> Maybe Aeson.Value -> IO MCPEventStream
+    resultStream req_id res err_data = case res of
         ProcessServerError err ->
-            return $ EventYield (errorMessage req_id iNTERNAL_ERROR err) EventStop
+            return $ EventYield (errorMessage req_id iNTERNAL_ERROR err Nothing) EventStop
         ProcessRPCError code msg ->
-            return $ EventYield (errorMessage req_id code msg) EventStop
+            return $ EventYield (errorMessage req_id code msg err_data) EventStop
         ProcessSuccess response ->
             return $
                 flip EventYield EventStop $
@@ -525,30 +685,145 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
                                                     JSONRPCError rPC_VERSION req_id $
                                                         clientInputErrorInfo ci_mthd err_info
                                     Right ci_resp -> do
-                                        result <-
-                                            modifyMVar state_var $
-                                                runWithCurrentUser $
-                                                    runExceptT $
-                                                        ci_cont ci_resp
+                                        (result, cont_data) <-
+                                            runHandler legacy_context $
+                                                (,) <$> runExceptT (ci_cont ci_resp) <*> takeErrorData
                                         case result of
-                                            Left err -> resultStream req_id (ProcessServerError err)
-                                            Right response -> resultStream req_id response
+                                            Left err -> resultStream req_id (ProcessServerError err) Nothing
+                                            Right response -> resultStream req_id response cont_data
                 return (rest, release)
 
-    request_context :: RequestContext
-    request_context = httpRequestContext mcp_http_headers
+    legacy_context :: RequestContext
+    legacy_context = httpRequestContext mcp_http_headers
 
-    runWithCurrentUser :: StateT MCPServerState IO a -> MCPServerState -> IO (MCPServerState, a)
-    runWithCurrentUser action cur_st = do
-        let cur_st_with_user = cur_st{mcp_current_user = mb_user}
-        (result, final_st) <- runStateT (withRequestContext request_context action) cur_st_with_user
-        pure (final_st{mcp_current_user = Nothing}, result)
+    -- -----------------------------------------------------------------------
+    -- Shared
+    -- -----------------------------------------------------------------------
 
-{- | The t'RequestContext' of a request to an HTTP transport, from its
-headers: all of them in 'request_http_headers', and the value of the
+    -- Run an action on the shared state with the current user and the
+    -- request context set, clearing both before the state is released. If
+    -- the action throws, modifyMVar puts the state from before back.
+    runHandler :: RequestContext -> StateT MCPServerState IO a -> IO a
+    runHandler ctx action =
+        modifyMVar state_var $ \cur_st -> do
+            let cur_st_with_user = cur_st{mcp_current_user = mb_user}
+            (result, final_st) <- runStateT (withRequestContext ctx action) cur_st_with_user
+            pure (final_st{mcp_current_user = Nothing}, result)
+
+    -- Finalize handler state after a request
+    finalize :: IO ()
+    finalize =
+        modifyMVar_ state_var $
+            \st@MCPServerState
+                { mcp_handler_state = handler_st
+                , mcp_handler_finalize = mb_finalizer
+                } -> do
+                    case mb_finalizer of
+                        Nothing -> return st
+                        Just handler_finalize -> do
+                            handler_st' <- handler_finalize handler_st
+                            return st{mcp_handler_state = handler_st'}
+
+-- | The rest of an accepted @subscriptions\/listen@ stream: a keep-alive
+-- comment every 15 seconds, until the client closes the connection.
+keepAlive :: MCPEventStream
+keepAlive = EventAwait (threadDelay 15000000 >> return (EventKeepAlive keepAlive))
+
+-- | The HTTP status of a modern request's JSON-RPC error.
+modernErrorStatus :: JSONRPCErrorInfo -> Status
+modernErrorStatus (JSONRPCErrorInfo code _ _)
+    | code == mETHOD_NOT_FOUND = status404
+    | code `elem` [hEADER_MISMATCH, mISSING_REQUIRED_CLIENT_CAPABILITY, uNSUPPORTED_PROTOCOL_VERSION] =
+        status400
+    | otherwise = status200
+
+{- | Check the request headers of a modern request against its body, as the
+Streamable HTTP transport of revision @2026-07-28@ requires, and say what is
+wrong ('Nothing' when they match):
+
+* @MCP-Protocol-Version@ must be present and equal the @_meta@ protocol
+  version;
+* @Mcp-Method@ must be present and equal the JSON-RPC method;
+* for @tools\/call@ and @prompts\/get@, @Mcp-Name@ must be present and
+  equal @params.name@; for @resources\/read@, @params.uri@.
+
+Header names are compared case-insensitively, values case-sensitively,
+after removing surrounding spaces and tabs.  An @Mcp-Name@ value written as
+@=?base64?...?=@ is decoded first (see 'decodeHeaderValue').  A value with
+characters a header value must not carry, or invalid Base64 in the encoded
+form, is a mismatch too.  The answer to any of these is JSON-RPC error
+@-32020@ ('hEADER_MISMATCH') with status @400@.
+
+The checks run in the order listed.  @Mcp-Param-*@ headers are not checked:
+they belong to tool parameters marked with @x-mcp-header@, and the library
+declares none.
+-}
+modernHeaderMismatch :: RequestHeaders -> RequestMeta -> Text -> Aeson.Value -> Maybe Text
+modernHeaderMismatch hdrs meta mthd params =
+    check "MCP-Protocol-Version" False (Just (meta_protocol_version meta))
+        <|> check "Mcp-Method" False (Just mthd)
+        <|> case nameMember of
+            Just member -> check "Mcp-Name" True (bodyString member)
+            Nothing -> Nothing
+  where
+    nameMember = case mthd of
+        "tools/call" -> Just "name"
+        "prompts/get" -> Just "name"
+        "resources/read" -> Just "uri"
+        _ -> Nothing
+    bodyString member = case params of
+        Aeson.Object o | Just (Aeson.String v) <- KM.lookup member o -> Just v
+        _ -> Nothing
+
+    check :: Text -> Bool -> Maybe Text -> Maybe Text
+    check name encoded body_value = case lookup (fromString (T.unpack name)) hdrs of
+        Nothing -> Just ("Header mismatch: required header " <> name <> " is missing")
+        Just raw -> case decodeHeaderValue encoded raw of
+            Left why -> Just ("Header mismatch: " <> name <> " header " <> why)
+            Right hv
+                | Just hv == body_value -> Nothing
+                | otherwise ->
+                    Just $
+                        "Header mismatch: "
+                            <> name
+                            <> " header value '"
+                            <> hv
+                            <> "' does not match body value '"
+                            <> fromMaybe "" body_value
+                            <> "'"
+
+{- | The value of a request header as text, after removing surrounding
+spaces and tabs.  It must consist of visible ASCII characters, spaces and
+tabs.  When the 'Bool' is 'True' and the value is written in the Base64
+sentinel form of revision @2026-07-28@, @=?base64?{Base64}?=@ (markers
+lowercase, as sent), the Base64 part is decoded (it must be valid, padded
+Base64 of UTF-8 text).  'Left' says what is wrong.
+-}
+decodeHeaderValue :: Bool -> BS.ByteString -> Either Text Text
+decodeHeaderValue encoded raw0
+    | not (BS.all allowed raw) = Left "contains invalid characters"
+    | encoded
+    , Just inner <- BS.stripPrefix "=?base64?" raw >>= BS.stripSuffix "?=" =
+        case Base64.decode inner of
+            Left _ -> Left "is not valid Base64"
+            Right bytes -> either (const (Left "is not valid UTF-8")) Right (decodeUtf8' bytes)
+    | otherwise = either (const (Left "is not valid UTF-8")) Right (decodeUtf8' raw)
+  where
+    raw = trimOWS raw0
+    allowed c = (c >= 0x20 && c <= 0x7e) || c == 0x09
+
+-- | Remove leading and trailing spaces and tabs (HTTP optional whitespace).
+trimOWS :: BS.ByteString -> BS.ByteString
+trimOWS = BSC.dropWhileEnd isOWS . BSC.dropWhile isOWS
+  where
+    isOWS c = c == ' ' || c == '\t'
+
+{- | The t'RequestContext' of a legacy-era request to an HTTP transport, from
+its headers: all of them in 'request_http_headers', and the value of the
 @MCP-Protocol-Version@ header (when present and valid UTF-8, as sent) in
-'request_protocol_version'.  Every request belongs to the 'LegacyEra'; the
-client capabilities are not known, as the HTTP transports have no sessions.
+'request_protocol_version'.  The client capabilities are not known, as the
+HTTP transports have no sessions.  A modern-era request gets
+'MCP.Server.Modern.modernRequestContext' instead, built from its @_meta@.
 -}
 httpRequestContext :: RequestHeaders -> RequestContext
 httpRequestContext hdrs =
@@ -562,9 +837,22 @@ httpRequestContext hdrs =
 -- Response helpers
 -- ---------------------------------------------------------------------------
 
-errorMessage :: RequestId -> Int -> Text -> JSONRPCMessage
-errorMessage req_id code msg =
-    ErrorMessage $ JSONRPCError rPC_VERSION req_id $ JSONRPCErrorInfo code msg Nothing
+errorMessage :: RequestId -> Int -> Text -> Maybe Aeson.Value -> JSONRPCMessage
+errorMessage req_id code msg err_data =
+    ErrorMessage $ JSONRPCError rPC_VERSION req_id $ JSONRPCErrorInfo code msg err_data
+
+-- | A single JSON-RPC message as an @application\/json@ body.
+jsonResponse :: Status -> JSONRPCMessage -> MCPHTTPResponse
+jsonResponse status msg =
+    MCPHTTPResponse
+        { mcp_http_status = status
+        , mcp_http_response_headers = [(hContentType, "application/json")]
+        , mcp_http_response_body = MCPHTTPBodyBytes (encode msg)
+        }
+
+-- | A JSON-RPC error for the given request as an @application\/json@ body.
+jsonError :: Status -> RequestId -> JSONRPCErrorInfo -> MCPHTTPResponse
+jsonError status req_id = jsonResponse status . ErrorMessage . JSONRPCError rPC_VERSION req_id
 
 emptyResponse :: Status -> ResponseHeaders -> MCPHTTPResponse
 emptyResponse status hdrs = MCPHTTPResponse status hdrs MCPHTTPBodyEmpty

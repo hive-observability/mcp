@@ -94,6 +94,9 @@ createSimpleHTTPTestState = do
             , mcp_instructions = Nothing
             , mcp_process_handlers = processHandlers
             , mcp_origin_validator = Nothing
+            , mcp_cache_ttl_ms = 0
+            , mcp_cache_scope = CachePrivate
+            , mcp_error_data = Nothing
             }
 
 -- ---------------------------------------------------------------------------

@@ -34,6 +34,12 @@ module MCP.Server.Common (
     toolTextResult,
     toolTextError,
 
+    -- * Error helpers
+    rpcErrorWithData,
+    resourceNotFound,
+    requireClientCapabilities,
+    missingClientCapabilities,
+
     -- * Server state
     MCPServerState (..),
     initMCPServerState,
@@ -47,6 +53,7 @@ module MCP.Server.Common (
     legacyRequestContext,
     getRequestContext,
     withRequestContext,
+    takeErrorData,
 
     -- * Type families
     MCPHandlerState,
@@ -115,6 +122,15 @@ data ProcessResult a where
     arrives; there is no wait timeout.
     * __Stdio__: the request is written to stdout and the response is read
     synchronously from stdin (blocks until the client responds).
+
+    This holds for requests of the 'LegacyEra' only.  Revision @2026-07-28@
+    ('ModernEra') has no server-to-client requests; its replacement, multi
+    round-trip requests (@InputRequiredResult@), is not supported yet.  A
+    modern request whose handler returns 'ProcessClientInput' ends with
+    @-32021@ when the client did not declare the capability the method
+    needs (@sampling@, @elicitation@ or @roots@), and with @-32603@
+    otherwise; the continuation is not run (see
+    @clientInputUnsupported@ in "MCP.Server.Modern").
     -}
     ProcessClientInput ::
         -- | JSON-RPC method name for the client request
@@ -190,18 +206,27 @@ data ProcessHandlers
 
     It is never consulted for a built-in method whose handler is set, nor
     for @initialize@, @ping@ and @logging\/setLevel@, which the library
-    always answers itself.  On the stdio transport the initialization gate
-    applies first: before @initialize@ it is not consulted (see
-    'processMethod').
+    always answers itself, nor for @server\/discover@ and
+    @subscriptions\/listen@ in a modern request.  In a modern request
+    ('ModernEra') the methods revision @2026-07-28@ removed are answered
+    with @-32601@ before it is consulted.  On the stdio transport the
+    initialization gate applies first to legacy requests: before
+    @initialize@ it is not consulted (see 'processMethod').
 
     When it declines, the request is answered as if there were no fallback:
     @-32601@ (method not found), or, for a built-in method with invalid
     params, @-32602@.  A 'Left' from 'MCPServerT' (e.g. 'throwError') is
     answered with @-32603@ like any handler's.  Its result goes through the
-    same post-processing as the built-in results (on the wire the @_meta@
-    objects of a result are flattened by 'recurReplaceMeta'), and it may
-    return 'ProcessClientInput'.  'getCurrentUser' and 'getRequestContext'
-    work as in any handler.
+    same post-processing as the built-in results: in the 'LegacyEra' the
+    @_meta@ objects of a result are flattened by 'recurReplaceMeta'; in the
+    'ModernEra' @_meta@ is kept, and @resultType@, the caching hints (for
+    the cacheable methods) and the server info are added only where the
+    result does not set them, so an extension method can answer with its
+    own @ttlMs@, @cacheScope@ or @resultType@ (e.g. @\"task\"@).  It may
+    return 'ProcessClientInput' (legacy era only, see there).
+    'getCurrentUser' and 'getRequestContext' work as in any handler; the
+    request context tells the era and, in the modern era, the client's
+    capabilities, @extensions@ included.
 
     'defaultProcessHandlers' leaves it 'Nothing'.
     -}
@@ -240,10 +265,18 @@ toolHandler name desc input handler =
 
 {- | Create the raw process handlers from a list of tool handlers.
 
-The resulting @tools\/call@ handler answers a call to a tool name that is
-not in the list with JSON-RPC error @-32602@ ('iNVALID_PARAMS'), as the
-@2025-06-18@ specification does, and a call that omits arguments listed as
-@required@ in the tool's input schema with @-32602@ as well.
+The resulting @tools\/list@ handler lists the tools in the order given
+(a deterministic order, as revision @2026-07-28@ asks).  The @tools\/call@
+handler answers a call to a tool name that is not in the list with JSON-RPC
+error @-32602@ ('iNVALID_PARAMS'), as both revisions do.  A call that omits
+arguments listed as @required@ in the tool's input schema is answered
+according to the request's era (see 'getRequestContext'):
+
+* 'LegacyEra' (and no request context, e.g. a direct 'processMethod'
+  call): JSON-RPC error @-32602@, as before.
+* 'ModernEra': a tool result with @isError: true@ and a text block naming
+  the missing arguments, the way revision @2026-07-28@ reports input
+  validation errors (a \"tool execution error\" the model can correct).
 -}
 withToolHandlers :: [ToolHandler] -> ProcessHandlers -> ProcessHandlers
 withToolHandlers ths ph =
@@ -275,13 +308,18 @@ withToolHandlers ths ph =
     tool_map = Map.fromList $ fmap (\th -> (tool_name th, th)) ths
 
     missing_required :: Set Text -> MCPServerT (ProcessResult CallToolResult)
-    missing_required reqs = return $ ProcessRPCError iNVALID_PARAMS $ "Missing required arguments: " <> T.intercalate ", " (Set.toList reqs)
+    missing_required reqs = do
+        let msg = "Missing required arguments: " <> T.intercalate ", " (Set.toList reqs)
+        era <- maybe LegacyEra request_era <$> getRequestContext
+        return $ case era of
+            LegacyEra -> ProcessRPCError iNVALID_PARAMS msg
+            ModernEra -> ProcessSuccess (toolTextError msg)
 
     call_handler :: CallToolParams -> MCPServerT (ProcessResult CallToolResult)
     call_handler CallToolParams{name = t_name, arguments = args} =
         case Map.lookup t_name tool_map of
-            -- The 2025-06-18 specification answers an unknown tool name with
-            -- "invalid params": the method exists, its argument does not.
+            -- Both revisions answer an unknown tool name with "invalid
+            -- params": the method exists, its argument does not.
             Nothing ->
                 return $ ProcessRPCError iNVALID_PARAMS ("Tool not found: " <> t_name)
             Just ToolHandler{tool_input = InputSchema{required = required}, tool_handler = handler} ->
@@ -352,9 +390,12 @@ Creates a new server state with:
 
 Everything else starts empty (no client capabilities, no request context);
 in particular 'mcp_origin_validator' is
-'Nothing' (no @Origin@ restriction).  Set further fields with a record
+'Nothing' (no @Origin@ restriction), and the caching hints of revision
+@2026-07-28@ are @ttlMs: 0@ ('mcp_cache_ttl_ms') and @cacheScope:
+\"private\"@ ('mcp_cache_scope').  Set further fields with a record
 update, e.g.
-@(initMCPServerState ...){mcp_origin_validator = Just (== \"https:\/\/app.example.com\")}@.
+@(initMCPServerState ...){mcp_origin_validator = Just (== \"https:\/\/app.example.com\")}@
+or @(initMCPServerState ...){mcp_cache_ttl_ms = 300000}@.
 -}
 initMCPServerState ::
     -- | Initial handler state
@@ -391,6 +432,9 @@ initMCPServerState init_state handler_init handler_finalize server_caps impl ins
         , mcp_instructions = instructions
         , mcp_process_handlers = handlers
         , mcp_origin_validator = Nothing
+        , mcp_cache_ttl_ms = 0
+        , mcp_cache_scope = CachePrivate
+        , mcp_error_data = Nothing
         }
 
 {- | Read the authenticated user associated with the request currently being
@@ -417,6 +461,9 @@ The revisions up to @2025-11-25@ are session based: the client sends
 there hold for every later request.  From @2026-07-28@ on, the protocol is
 stateless: there is no @initialize@, and every request carries the protocol
 version, the client capabilities and the log level in its @_meta@.
+
+The server serves both on the same endpoint and tells them apart per
+request (see @requestEra@ in "MCP.Server.Modern").
 -}
 data ProtocolEra
     = -- | A request of a session-based revision (@2025-11-25@ and earlier).
@@ -440,9 +487,10 @@ request.  What the transports fill in:
   @initialize@, the protocol version the server answered it with, and the
   client capabilities it carried (typed and raw).  No HTTP headers.
 
-In this version every request belongs to the 'LegacyEra'.  For a
-'ModernEra' request the protocol version, client capabilities and log level
-will come from the request's own @_meta@.
+For a 'ModernEra' request (revision @2026-07-28@, on HTTP and stdio) the
+protocol version, the client capabilities (typed when they decode, raw
+always) and the log level come from the request's own @_meta@, whatever
+other requests sent before; 'request_http_headers' is set on HTTP.
 -}
 data RequestContext = RequestContext
     { request_era :: ProtocolEra
@@ -460,9 +508,11 @@ data RequestContext = RequestContext
     @elicitation.url@ or @sampling.tools@.
     -}
     , request_log_level :: Maybe LoggingLevel
-    {- ^ The log level the request asks for, if any.  Always 'Nothing' in the
-    'LegacyEra', where the client sets the level for the whole session with
-    @logging\/setLevel@, which is kept in 'mcp_log_level'.
+    {- ^ The log level the request asks for in
+    @_meta[\"io.modelcontextprotocol\/logLevel\"]@, if any ('ModernEra').
+    Always 'Nothing' in the 'LegacyEra', where the client sets the level for
+    the whole session with @logging\/setLevel@, which is kept in
+    'mcp_log_level'.
     -}
     , request_http_headers :: Maybe RequestHeaders
     -- ^ All headers of the HTTP request; 'Nothing' on the stdio transport
@@ -612,10 +662,38 @@ data MCPServerState = MCPServerState
     -- The value is compared as sent, e.g. @https:\/\/app.example.com@ or
     -- @null@.  On the authenticated transport authentication is checked
     -- first.  The stdio transport ignores this field.
+    , mcp_cache_ttl_ms :: Int
+    -- ^ The @ttlMs@ caching hint (milliseconds, @>= 0@) the server adds to
+    -- the results revision @2026-07-28@ calls cacheable: @server\/discover@,
+    -- @tools\/list@, @prompts\/list@, @resources\/list@,
+    -- @resources\/templates\/list@ and @resources\/read@.  A result that
+    -- already carries @ttlMs@ keeps its own.  'initMCPServerState' sets @0@
+    -- (\"immediately stale\"): what clients assume for a server that sends no
+    -- hint, because the library cannot know how often an application's
+    -- lists and resources change and has no way to notify clients when they
+    -- do.  Raise it when they are static, e.g. @300000@ for five minutes.
+    -- Legacy-era results never carry it.
+    , mcp_cache_scope :: CacheScope
+    -- ^ The @cacheScope@ caching hint added next to 'mcp_cache_ttl_ms'.
+    -- 'initMCPServerState' sets 'CachePrivate': results may then only be
+    -- reused within one authorization context.  Set 'CachePublic' only when
+    -- the cacheable results are the same for every user.
+    , mcp_error_data :: Maybe Aeson.Value
+    -- ^ The @data@ member of the JSON-RPC error the current request ends
+    -- with, set by 'rpcErrorWithData' and the helpers built on it.  The
+    -- transports read and clear it after each handler call ('takeErrorData'),
+    -- so it never outlives the request.
     }
 
 {- | Normalize @_meta@ fields in JSON-RPC responses.
 Promotes the contents of @_meta@ objects up one level and removes the @_meta@ key.
+
+The transports apply it to every result of a legacy-era request, so the
+members of a @_meta@ (of the result, a tool, a content block, ...) reach a
+legacy client as members of the enclosing object; the original library did
+this from its first version, and the legacy output is kept byte for byte.
+Results of modern-era requests are not flattened: they carry @_meta@ as
+@_meta@ (see "MCP.Server.Modern").
 -}
 recurReplaceMeta :: Aeson.Value -> Aeson.Value
 recurReplaceMeta (Aeson.Array arr) =
@@ -653,6 +731,107 @@ clientInputErrorInfo ci_mthd client_err@(JSONRPCErrorInfo _ client_msg _) =
         ("Client answered " <> ci_mthd <> " with an error: " <> client_msg)
         (Just (toJSON client_err))
 
+{- | Answer the current request with a JSON-RPC error that carries a @data@
+member.  'ProcessRPCError' has no room for @data@, so this stores it in
+'mcp_error_data', where the transports pick it up when they send the error;
+handlers return the result as usual:
+
+@
+handler params = rpcErrorWithData iNVALID_PARAMS \"Unknown region\" (object [\"region\" .= r])
+@
+
+The data is attached only when the request does end with this
+'ProcessRPCError'.
+-}
+rpcErrorWithData :: Int -> Text -> Aeson.Value -> MCPServerT (ProcessResult a)
+rpcErrorWithData code msg err_data = do
+    modify $ \st -> st{mcp_error_data = Just err_data}
+    return (ProcessRPCError code msg)
+
+{- | Read and clear 'mcp_error_data'.  The transports call it after every
+handler call; applications that call 'processMethod' directly can use it
+to see the @data@ of a 'ProcessRPCError'.
+-}
+takeErrorData :: StateT MCPServerState IO (Maybe Aeson.Value)
+takeErrorData = do
+    err_data <- gets mcp_error_data
+    modify $ \st -> st{mcp_error_data = Nothing}
+    return err_data
+
+{- | Answer a @resources\/read@ (or another request about a resource) for a
+URI that names no resource, with the error code of the request's era and
+@data: {\"uri\": ...}@:
+
+* 'ModernEra': @-32602@ (invalid params), as revision @2026-07-28@ requires
+  (it forbids the former @-32002@).
+* 'LegacyEra' or no request context: @-32002@, the code of revision
+  @2025-06-18@.
+-}
+resourceNotFound :: Text -> MCPServerT (ProcessResult a)
+resourceNotFound res_uri = do
+    era <- maybe LegacyEra request_era <$> getRequestContext
+    let code = case era of
+            ModernEra -> iNVALID_PARAMS
+            LegacyEra -> sERVER_NOT_INITIALIZED
+    rpcErrorWithData code "Resource not found" (object ["uri" Aeson..= res_uri])
+
+{- | The part of the given client capabilities that the client of the
+current request did not declare, or 'Nothing' when it declared all of them.
+
+The required capabilities are written as a @ClientCapabilities@ JSON
+object, e.g. @{\"sampling\": {}}@, @{\"elicitation\": {\"url\": {}}}@ or
+@{\"extensions\": {\"io.modelcontextprotocol\/skills\": {}}}@.  A member
+counts as declared when the client's capabilities have the same key; for
+an object value the check continues with its members, so
+@{\"elicitation\": {}}@ needs only @elicitation@ while
+@{\"elicitation\": {\"url\": {}}}@ needs @elicitation.url@.
+
+The client's capabilities are 'request_client_capabilities_raw' of the
+request context.  When they are not known (a legacy request on HTTP, which
+has no sessions, or no request context at all), nothing is reported
+missing: the server cannot tell.
+-}
+missingClientCapabilities :: Aeson.Value -> MCPServerT (Maybe Aeson.Value)
+missingClientCapabilities required = do
+    declared <- (>>= request_client_capabilities_raw) <$> getRequestContext
+    return $ case declared of
+        Nothing -> Nothing
+        Just decl -> missingFrom required decl
+  where
+    missingFrom (Aeson.Object req) (Aeson.Object decl) =
+        let missing = KM.mapMaybeWithKey (\k v -> maybe (Just v) (missingFrom v) (KM.lookup k decl)) req
+         in if KM.null missing then Nothing else Just (Aeson.Object missing)
+    missingFrom (Aeson.Object req) _
+        | KM.null req = Nothing
+        | otherwise = Just (Aeson.Object req)
+    missingFrom _ _ = Nothing
+
+{- | Run a handler only when the client of the current request declared the
+given capabilities (see 'missingClientCapabilities' for how they are
+written and compared); otherwise answer with JSON-RPC error @-32021@
+('mISSING_REQUIRED_CLIENT_CAPABILITY'), whose @data.requiredCapabilities@
+names the missing ones, as revision @2026-07-28@ requires.  On HTTP that
+error is sent with status @400@.
+
+@
+callToolHandler = Just $ \\params ->
+    requireClientCapabilities (object [\"sampling\" .= object []]) (summarise params)
+@
+
+When the client's capabilities are not known the handler runs.
+-}
+requireClientCapabilities ::
+    Aeson.Value -> MCPServerT (ProcessResult a) -> MCPServerT (ProcessResult a)
+requireClientCapabilities required action = do
+    missing <- missingClientCapabilities required
+    case missing of
+        Nothing -> action
+        Just caps ->
+            rpcErrorWithData
+                mISSING_REQUIRED_CLIENT_CAPABILITY
+                "Missing required client capability"
+                (object ["requiredCapabilities" Aeson..= caps])
+
 -- | Check if a RequestId is valid according to JSON-RPC 2.0 spec.
 isValidRequestId :: RequestId -> Bool
 isValidRequestId (RequestId v) =
@@ -682,6 +861,11 @@ This is the transport-agnostic core of the MCP server, used by both
 the HTTP and stdio transports.  It parses method parameters before
 delegating to the t'ProcessHandlers'.  A method that has no handler there
 goes to the 'fallbackHandler', if one is set, with its raw params.
+
+Modern-era requests (revision @2026-07-28@) do not come here directly: the
+transports send them through @runModernRequest@ in "MCP.Server.Modern",
+which answers @server\/discover@ and @subscriptions\/listen@ and rejects
+the removed methods before it calls this function with 'True'.
 
 The 'Bool' says whether the client sending this request has initialized
 the connection.  When it is 'False', only @\"ping\"@ and @\"initialize\"@
