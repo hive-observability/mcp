@@ -800,6 +800,22 @@ httpSpec t = describe (transport_name t) $ around (withModern t) $ do
             resp <- postWith env (modernHeaders "tools/call" (Just "bad-header-tool")) (call 3)
             errorCodeOf 400 (num 3) resp `shouldReturn` hEADER_MISMATCH
 
+    describe "error messages" $
+        it "shorten the client values they quote" $ \env -> do
+            let long_name = T.replicate 6000 "x"
+                req = modernReq 35 "tools/call" ["name" .= long_name]
+            resp <- postWith env (modernHeaders "tools/call" (Just "echo")) req
+            (code, e) <- expectError 400 (num 35) resp
+            code `shouldBe` hEADER_MISMATCH
+            case KM.lookup "message" e of
+                Just (Aeson.String m) -> do
+                    T.length m `shouldSatisfy` (< 200)
+                    ("\8230" `T.isInfixOf` m) `shouldBe` True
+                other -> expectationFailure ("expected a message, got " <> show other)
+            resp2 <- postWith env (modernHeaders "tools/call" (Just "region-tool") <> [("Mcp-Param-Region", BSC.pack (replicate 6000 'y'))]) (modernReq 36 "tools/call" ["name" .= ("region-tool" :: Text), "arguments" .= object ["region" .= ("us" :: Text)]])
+            (_, e2) <- expectError 400 (num 36) resp2
+            (KM.lookup "message" e2 >>= \case Aeson.String m -> Just (T.length m < 200); _ -> Nothing) `shouldBe` Just True
+
     describe "repeated headers" $ do
         let call_req = modernReq 26 "tools/call" ["name" .= ("echo" :: Text), "arguments" .= object ["message" .= ("x" :: Text)]]
             without names = filter ((`notElem` names) . fst)

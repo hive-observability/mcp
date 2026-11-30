@@ -820,7 +820,8 @@ body has no string @params.name@ (or @params.uri@) where one is required is
 malformed: @-32602@ ('iNVALID_PARAMS').
 
 Header names are compared case-insensitively, values case-sensitively,
-after removing surrounding spaces and tabs (see 'requestHeaderValue').  An
+after removing surrounding spaces and tabs (see 'requestHeaderValue').
+Values quoted in the error message are shortened ('quoteClientValue').  An
 @Mcp-Name@ value written as @=?base64?...?=@ is decoded first.  A value
 with characters a header value must not carry, invalid Base64 in the
 encoded form, or a header sent more than once with different values is a
@@ -866,9 +867,9 @@ modernHeaderMismatch hdrs version mthd params =
                 mismatch $
                     name
                         <> " header value '"
-                        <> hv
+                        <> quoteClientValue hv
                         <> "' does not match body value '"
-                        <> body_value
+                        <> quoteClientValue body_value
                         <> "'"
 
 {- | The t'RequestContext' of a legacy-era request to an HTTP transport, from
