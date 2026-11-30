@@ -94,10 +94,14 @@ This project targets GHC 9.12 (see `cabal.project`).
 
 ```haskell
 {-# LANGUAGE DataKinds #-}
+{-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TypeFamilies #-}
 
-import Control.Concurrent.MVar (newMVar)
+-- MyUser and greetSchema are placeholders for your own user type and
+-- the tool's JSON input schema.
+
+import Control.Concurrent.MVar (MVar, newMVar)
 import MCP.Server
 import Servant.Auth.Server (JWT)
 

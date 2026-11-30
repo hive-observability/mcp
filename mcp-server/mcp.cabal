@@ -27,12 +27,12 @@ description:
   .
   Three transports are provided: HTTP with authentication via
   @servant-auth-server@ (the scheme, e.g. JWT, is chosen by the application
-  through the @MCPAuth@ type family), a simple unauthenticated HTTP transport for local
-  development or use behind a reverse proxy, and a stdio transport for
-  subprocess-based integrations.  The HTTP transports implement the
-  Streamable HTTP transport at the @/mcp@ endpoint (SSE responses to
-  requests, @202@ for notifications and responses, @405@ for @GET@, optional
-  @Origin@ validation). An extensible handler framework
+  through the @MCPAuth@ type family), a simple unauthenticated HTTP
+  transport for local development or use behind a reverse proxy, and a
+  stdio transport for subprocess-based integrations.  The HTTP transports
+  implement the Streamable HTTP transport at the @/mcp@ endpoint (SSE
+  responses to requests, @202@ for notifications and responses, @405@ for
+  @GET@, optional @Origin@ validation). An extensible handler framework
   (@ProcessHandlers@, @ToolHandler@) allows implementing custom MCP servers
   with minimal boilerplate.
 

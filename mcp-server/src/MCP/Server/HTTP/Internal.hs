@@ -11,14 +11,15 @@ Maintainer:  <matti@dpella.io>, <lobo@dpella.io>
 
 Shared internals for HTTP-based MCP transports.
 
-Both HTTP transports in "MCP.Server.HTTP" (the authenticated
-'MCP.Server.HTTP.MCPAPI', scheme chosen by 'MCPAuth', and the
-unauthenticated 'MCP.Server.HTTP.simpleHttpApp') are Servant 'Servant.Raw'
-endpoints that hand every request at @\/mcp@ to 'mcpHTTPApplication'.  That
-WAI application reads the request into an 'MCPHTTPRequest' (method, headers,
-body) and runs the core, 'handleMCPHTTPRequest', which decides the complete
-'MCPHTTPResponse': status, headers and body.  The core is pure with respect
-to HTTP framing, so it can be tested and reused without Servant.
+Both HTTP transports in "MCP.Server.HTTP", the authenticated
+transport t'MCP.Server.HTTP.MCPAPI', whose scheme is chosen by 'MCPAuth',
+and the unauthenticated 'MCP.Server.HTTP.simpleHttpApp', are
+Servant t'Servant.API.Raw' endpoints that hand every request at @\/mcp@ to
+'mcpHTTPApplication'.  That WAI application reads the request into
+a t'MCPHTTPRequest' (method, headers, body) and runs the core,
+'handleMCPHTTPRequest', which decides the complete t'MCPHTTPResponse':
+status, headers and body.  The core is pure with respect to HTTP framing,
+so it can be tested and reused without Servant.
 
 The core implements the Streamable HTTP transport of MCP revision
 @2025-06-18@:
@@ -151,7 +152,7 @@ data MCPHTTPResponse = MCPHTTPResponse
     , mcp_http_response_body :: MCPHTTPBody
     }
 
--- | Body of an 'MCPHTTPResponse'.
+-- | Body of an t'MCPHTTPResponse'.
 data MCPHTTPBody
     = -- | No body (e.g. @202@, @405@)
       MCPHTTPBodyEmpty
@@ -181,7 +182,7 @@ data MCPEventStream
 {- | WAI application for the MCP endpoint.
 
 Expects the request's 'Wai.pathInfo' to be what is left after the endpoint
-path (Servant's 'Servant.Raw' strips @mcp@): an empty path (or a single
+path (Servant's t'Servant.API.Raw' strips @mcp@): an empty path (or a single
 trailing slash) is the endpoint itself, anything else is answered with
 @404@.  The request body is read completely before the core runs.
 
@@ -214,7 +215,7 @@ mcpHTTPApplication state_var mb_user wai_req respond
     endpointPath [""] = True
     endpointPath _ = False
 
--- | Convert an 'MCPHTTPResponse' into a WAI response.
+-- | Convert an t'MCPHTTPResponse' into a WAI response.
 mcpHTTPResponseToWai :: MCPHTTPResponse -> Wai.Response
 mcpHTTPResponseToWai MCPHTTPResponse{..} =
     case mcp_http_response_body of

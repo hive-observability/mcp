@@ -19,7 +19,8 @@
   `Auth MCPAuth MCPHandlerUser`, where `MCPAuth :: [Type]` is a new open type
   family exported from `MCP.Server.Common` (and `MCP.Server`). The library
   provides no instance, so any scheme with a `servant-auth-server` `IsAuth`
-  instance can be plugged in (for example an opaque-token lookup).
+  instance can be plugged in (for example an opaque-token lookup). The
+  READMEs, haddocks and package description document the new requirement.
 - **Breaking**: both HTTP transports are now a Servant `Raw` endpoint at
   `/mcp` that hands every request to one core,
   `MCP.Server.HTTP.Internal.handleMCPHTTPRequest`. The core receives the
@@ -87,11 +88,6 @@
   JSON-RPC error `-32602` (invalid params), as the `2025-06-18` specification
   shows, instead of `-32601` (method not found). The message text
   (`Tool not found: <name>`) is unchanged.
-- The test suite and the example server compile again: both now declare
-  `type instance MCPAuth = '[JWT]`.
-- Documentation (READMEs, haddocks, package description) describes `MCPAuth`
-  and no longer refers to the HTTP transport as JWT-only or to the
-  nonexistent module `MCP.Server.SimpleHTTP`.
 
 ### Migration
 - Applications serving `MCPAPI` must add exactly one instance. To keep the
