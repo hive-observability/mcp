@@ -398,14 +398,10 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
         body <- mcp_http_body
         case Aeson.eitherDecode body of
             Left err ->
-                return $ badRequest pARSE_ERROR ("Parse error: " <> T.pack err) Nothing
+                return $ withoutReadableId pARSE_ERROR ("Parse error: " <> T.pack err)
             Right json_value -> case Aeson.fromJSON json_value of
                 Aeson.Error err ->
-                    return $
-                        badRequest
-                            iNVALID_REQUEST
-                            ("Invalid JSON-RPC message: " <> T.pack err)
-                            Nothing
+                    return $ withoutReadableId iNVALID_REQUEST ("Invalid JSON-RPC message: " <> T.pack err)
                 Aeson.Success msg -> do
                     logDebug "[request] " (encode msg)
                     handleMessage msg
@@ -467,16 +463,24 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
             jsonError status400 (fromMaybe (RequestId Aeson.Null) mb_id) $
                 JSONRPCErrorInfo iNVALID_REQUEST msg err_data
 
+    -- A 400 whose id cannot be read (a malformed body, a batch, a message
+    -- without method, an unusable id).  When the MCP-Protocol-Version header
+    -- names a modern revision the error has no id member, as the 2026-07-28
+    -- schema has it; otherwise "id": null, as before (legacy bytes kept).
+    withoutReadableId :: Int -> Text -> MCPHTTPResponse
+    withoutReadableId code msg
+        | modernVersionHeader = jsonErrorWithoutId status400 (JSONRPCErrorInfo code msg Nothing)
+        | otherwise = badRequest code msg Nothing
+
     -- A response or error answers a legacy server-to-client request; the
     -- modern revision has none.
     answerVersionError :: Maybe MCPHTTPResponse
     answerVersionError
         | modernVersionHeader =
             Just $
-                badRequest
+                withoutReadableId
                     iNVALID_REQUEST
                     "Bad Request: protocol version 2026-07-28 has no server-to-client requests, so the server expects no responses"
-                    Nothing
         | otherwise = legacyVersionError Nothing
 
     handleMessage :: JSONRPCMessage -> IO MCPHTTPResponse
@@ -499,17 +503,11 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
             | otherwise -> deliverAnswer answer_id (Left err_info)
         RequestMessage (JSONRPCRequest jsonrpc req_id method params)
             | jsonrpc /= rPC_VERSION ->
-                return $
-                    badRequest
-                        iNVALID_REQUEST
-                        ("Invalid jsonrpc version, must be '" <> rPC_VERSION <> "'")
-                        (validId req_id)
+                return $ case validId req_id of
+                    Just i -> badRequest iNVALID_REQUEST ("Invalid jsonrpc version, must be '" <> rPC_VERSION <> "'") (Just i)
+                    Nothing -> withoutReadableId iNVALID_REQUEST ("Invalid jsonrpc version, must be '" <> rPC_VERSION <> "'")
             | not (isValidRequestId req_id) ->
-                return $
-                    badRequest
-                        iNVALID_REQUEST
-                        "Invalid request ID, must be string, number, or null"
-                        Nothing
+                return $ withoutReadableId iNVALID_REQUEST "Invalid request ID, must be string, number, or null"
             | httpEra method params == ModernEra -> handleModernRequest req_id method params
             | Just err <- legacyVersionError (Just req_id) -> return err
             | not (accepts ("text" // "event-stream")) -> return (emptyResponse status406 [])
@@ -527,10 +525,7 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
         | otherwise = Nothing
 
     invalidVersion =
-        badRequest
-            iNVALID_REQUEST
-            ("Invalid jsonrpc version, must be '" <> rPC_VERSION <> "'")
-            Nothing
+        withoutReadableId iNVALID_REQUEST ("Invalid jsonrpc version, must be '" <> rPC_VERSION <> "'")
 
     -- Hand a client's answer to the pending server-to-client request with the
     -- same id, removing the entry in the same step.  An answer that no request

@@ -800,6 +800,30 @@ httpSpec t = describe (transport_name t) $ around (withModern t) $ do
             resp <- postWith env (modernHeaders "tools/call" (Just "bad-header-tool")) (call 3)
             errorCodeOf 400 (num 3) resp `shouldReturn` hEADER_MISMATCH
 
+    describe "errors whose id cannot be read" $ do
+        let raw env hdrs body = send (env_app env) HTTP.methodPost "/mcp" (hdrs <> env_auth env) body
+            noId resp = do
+                statusOf resp `shouldBe` 400
+                v <- bodyJSON resp
+                field "id" v `shouldBe` Nothing
+                (field "error" v >>= field "code") `shouldSatisfy` (/= Nothing)
+            nullId resp = do
+                statusOf resp `shouldBe` 400
+                v <- bodyJSON resp
+                field "id" v `shouldBe` Just Aeson.Null
+            bodies =
+                [ "{"
+                , "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}]"
+                , "{\"jsonrpc\":\"2.0\",\"id\":1}"
+                , "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}"
+                , "{\"jsonrpc\":\"2.0\",\"id\":{\"a\":1},\"method\":\"tools/list\"}"
+                ]
+            legacy_hdrs = [("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream")]
+        it "has no id when the request is modern by its header" $ \env ->
+            forM_ bodies $ \b -> raw env (modernHeaders "tools/list" Nothing) b >>= noId
+        it "keeps id null otherwise" $ \env ->
+            forM_ (take 3 bodies) $ \b -> raw env legacy_hdrs b >>= nullId
+
     describe "error messages" $
         it "shorten the client values they quote" $ \env -> do
             let long_name = T.replicate 6000 "x"
@@ -847,9 +871,11 @@ httpSpec t = describe (transport_name t) $ around (withModern t) $ do
         it "answers a POSTed response with a modern header accurately" $ \env -> do
             let answer = object ["jsonrpc" .= ("2.0" :: Text), "id" .= (1 :: Int), "result" .= object []]
             resp <- postWith env (modernHeaders "tools/list" Nothing) answer
-            (code, e) <- expectError 400 Aeson.Null resp
-            code `shouldBe` iNVALID_REQUEST
-            (KM.lookup "message" e >>= \case Aeson.String m -> Just ("no server-to-client requests" `T.isInfixOf` m); _ -> Nothing)
+            statusOf resp `shouldBe` 400
+            body <- bodyJSON resp
+            field "id" body `shouldBe` Nothing
+            (field "error" body >>= field "code") `shouldBe` Just (num iNVALID_REQUEST)
+            (field "error" body >>= field "message" >>= \case Aeson.String m -> Just ("no server-to-client requests" `T.isInfixOf` m); _ -> Nothing)
                 `shouldBe` Just True
 
     describe "protocol version" $ do
