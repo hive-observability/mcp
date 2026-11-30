@@ -6,7 +6,9 @@
 - `extensions :: Maybe (Map Text Value)` on `ServerCapabilities` and
   `ClientCapabilities`: the MCP extensions (revision `2026-07-28`) a server
   or client supports, keyed by extension identifier (for example
-  `"io.modelcontextprotocol/tasks"`), each mapped to its settings object. It
+  `"io.modelcontextprotocol/tasks"`), each mapped to its settings object (the
+  schema requires an object; the field accepts any JSON value, so
+  applications should supply objects). It
   is omitted from the JSON when `Nothing`, so values that do not set it
   encode exactly as before.
 

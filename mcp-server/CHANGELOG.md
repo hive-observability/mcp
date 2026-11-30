@@ -28,20 +28,26 @@
   transports fill in the headers and the `MCP-Protocol-Version` header's
   value (client capabilities are unknown there: there are no sessions), the
   stdio transport the version and capabilities of `initialize`. Also new:
-  `legacyRequestContext`, `withRequestContext` (for applications that call
-  `processMethod` directly; it restores the previous context on exit, so it
-  nests), `MCP.Server.HTTP.Internal.httpRequestContext`,
+  `redactCredentialHeaders` (the `Show` instance of `RequestContext` uses it,
+  as the headers include credentials such as `Authorization`; the field
+  itself is unfiltered), `legacyRequestContext`, `withRequestContext` (for
+  applications that call `processMethod` directly; it restores the previous
+  context on exit, so it nests), `MCP.Server.HTTP.Internal.httpRequestContext`
   and the `MCPServerState` field `mcp_request_context`. The stdio transport
   keeps what `initialize` established in its own loop, not in
   `MCPServerState`.
+- `mcp` depends on `case-insensitive` directly (it already did through
+  `http-types`), for the case-insensitive header names in
+  `redactCredentialHeaders`.
 - Catch-all method handler: the new field `fallbackHandler :: Maybe (Text ->
   Value -> MCPServerT (Maybe (ProcessResult Value)))` of `ProcessHandlers`.
   It receives the method name and raw params of every request the library
   has no handler for (methods it does not know, such as those of MCP
   extensions like `skills/list` or `tasks/get`, and built-in methods whose
   own handler is `Nothing`) and answers it with `Just` a result, or declines
-  with `Nothing`, in which case the request is answered as before (`-32601`
-  method not found). It never shadows a built-in method whose handler is set,
+  with `Nothing`, in which case the request is answered as before: `-32601`
+  (method not found), or, for a built-in method whose handler is unset and
+  whose params are malformed, `-32602` (invalid params). It never shadows a built-in method whose handler is set,
   nor `initialize`, `ping` and `logging/setLevel`; on stdio the
   initialization gate applies to it. It runs in `MCPServerT` with
   `getCurrentUser` and `getRequestContext` available, on both HTTP

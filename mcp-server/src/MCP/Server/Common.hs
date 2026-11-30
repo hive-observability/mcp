@@ -556,8 +556,8 @@ the handler's own context is back in effect once the inner call returns.
 
 A handler failure ('Left' in 'MCPServerT', a JSON-RPC error) is part of the
 action's result, so the previous value is restored then too.  If the action
-throws an exception, the state it changed is lost with it (that is how
-t'StateT' over t'IO' behaves), so the caller's state, with its own context,
+throws an exception, the state it changed is lost with it (as with any
+action of the type t'StateT' over t'IO'), so the caller's state, with its own context,
 stays in effect.
 -}
 withRequestContext :: RequestContext -> StateT MCPServerState IO a -> StateT MCPServerState IO a

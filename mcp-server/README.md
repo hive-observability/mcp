@@ -190,7 +190,9 @@ Inside a handler, `getCurrentUser` returns the authenticated user and
 `getRequestContext` the context of the request being served: its protocol
 era, the protocol version in effect, the client capabilities (typed, and the
 raw JSON for members the types do not model), the requested log level and
-the HTTP headers. Each is `Nothing` when the transport does not know it: the
+the HTTP headers (unfiltered, so they include credentials such as the
+`Authorization` header; `show` of the context redacts them). Each is
+`Nothing` when the transport does not know it: the
 HTTP transports have no sessions, so they report the headers and the
 `MCP-Protocol-Version` header but not the client capabilities; the stdio
 transport reports what the client sent with `initialize`.
@@ -205,7 +207,8 @@ myTool _args = do
 Methods the library does not route itself, such as those of MCP extensions
 (`skills/list`, `tasks/get`, ...), go to the optional `fallbackHandler`. It
 gets the method name and the raw params, and returns `Just` a result or
-`Nothing` to let the library answer "method not found":
+`Nothing` to let the library answer as it would without it (normally
+"method not found"):
 
 ```haskell
 handlers = (withToolHandlers myTools defaultProcessHandlers)
