@@ -82,6 +82,7 @@ createStdioServerState =
                 , tools = Just (ToolsCapability{listChanged = Just True})
                 , completions = Just CompletionsCapability
                 , experimental = Nothing
+                , extensions = Nothing
                 }
         , mcp_implementation = Implementation "test-server-stdio" "1.0.0" Nothing
         , mcp_instructions = Nothing

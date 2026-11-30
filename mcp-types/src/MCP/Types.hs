@@ -1014,6 +1014,18 @@ instance FromJSON ElicitationCapability where
 
 Known capabilities are defined here, in this schema, but this is not a closed set:
 any client can define its own, additional capabilities.
+
+Decoding is tolerant, so that the capabilities of clients speaking any of the
+revisions @2025-06-18@, @2025-11-25@ and @2026-07-28@ decode:
+
+* Members this type does not model (for example @tasks@ from @2025-11-25@)
+  are ignored.
+* The contents of @sampling@ (@context@, @tools@) and @elicitation@
+  (@form@, @url@), which the newer revisions added, are accepted and
+  ignored: 'SamplingCapability' and 'ElicitationCapability' only record
+  that the capability is present.  Code that needs those members reads the
+  raw JSON the server keeps next to the decoded value (see
+  @RequestContext@ in "MCP.Server.Common" of the @mcp@ package).
 -}
 data ClientCapabilities = ClientCapabilities
     { roots :: Maybe RootsCapability
@@ -1024,6 +1036,13 @@ data ClientCapabilities = ClientCapabilities
     -- ^ Present if the client supports elicitation from the server.
     , experimental :: Maybe ExperimentalCapability
     -- ^ Experimental, non-standard capabilities that the client supports.
+    , extensions :: Maybe (Map Text Value)
+    {- ^ MCP extensions the client supports (revision @2026-07-28@ and
+    later), keyed by extension identifier, e.g.
+    @\"io.modelcontextprotocol\/tasks\"@.  Each value holds the
+    extension's settings; an empty object means support without settings.
+    Omitted from the JSON when 'Nothing'.
+    -}
     }
     deriving stock (Show, Eq, Generic)
 
@@ -1047,6 +1066,16 @@ data ServerCapabilities = ServerCapabilities
     -- ^ Present if the server supports argument autocompletion suggestions.
     , experimental :: Maybe ExperimentalCapability
     -- ^ Experimental, non-standard capabilities that the server supports.
+    , extensions :: Maybe (Map Text Value)
+    {- ^ MCP extensions the server supports (revision @2026-07-28@ and
+    later), keyed by extension identifier, e.g.
+    @\"io.modelcontextprotocol\/tasks\"@ or
+    @\"io.modelcontextprotocol\/skills\"@.  Each value holds the
+    extension's settings (e.g. @{\"directoryRead\": true}@); an empty
+    object means support without settings.  Omitted from the JSON when
+    'Nothing', so a server that does not set it advertises exactly what it
+    did before this field existed.
+    -}
     }
     deriving stock (Show, Eq, Generic)
 

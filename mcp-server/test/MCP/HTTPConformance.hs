@@ -127,7 +127,7 @@ newState =
             initializeTestState
             mb_handler_init
             mb_handler_finalize
-            (ServerCapabilities Nothing Nothing Nothing (Just (ToolsCapability Nothing)) Nothing Nothing)
+            (ServerCapabilities Nothing Nothing Nothing (Just (ToolsCapability Nothing)) Nothing Nothing Nothing)
             (Implementation "conformance-server" "1.0.0" Nothing)
             Nothing
             conformanceHandlers

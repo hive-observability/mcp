@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- `extensions :: Maybe (Map Text Value)` on `ServerCapabilities` and
+  `ClientCapabilities`: the MCP extensions (revision `2026-07-28`) a server
+  or client supports, keyed by extension identifier (for example
+  `"io.modelcontextprotocol/tasks"`), each mapped to its settings object. It
+  is omitted from the JSON when `Nothing`, so values that do not set it
+  encode exactly as before.
+
+### Changed
+- **Breaking** (source only): both records have one more field. Record
+  construction with field names needs `extensions = Nothing` (a missing field
+  is a warning, an error under `-Werror`); positional construction
+  (`ServerCapabilities a b c d e f`) needs one more argument.
+- `ClientCapabilities` is documented and tested to decode the capabilities of
+  clients of revisions `2025-06-18`, `2025-11-25` and `2026-07-28`, including
+  `sampling: {context, tools}`, `elicitation: {form, url}`, `tasks` and
+  unknown members. The members `SamplingCapability` and
+  `ElicitationCapability` do not model are accepted and ignored, as before.
+
 ## 0.1.1
 
 ### Added
