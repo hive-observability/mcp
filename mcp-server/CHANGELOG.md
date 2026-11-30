@@ -34,20 +34,24 @@ catch-all handler, `extensions`), and the new revision. Requires
   - the answer is one JSON-RPC response with `Content-Type:
     application/json` (HTTP `404` for `-32601`, `400` for `-32020`, `-32021`,
     `-32022`, `200` otherwise); a request id of `null` is `-32600`, sent
-    without an `id` member;
+    without an `id` member, and so is any other error whose id cannot be
+    read when the `MCP-Protocol-Version` header names `2026-07-28`;
+    messages quote client values shortened (`quoteClientValue`);
   - `server/discover` is answered by the library (`supportedVersions:
     ["2026-07-28", "2025-06-18"]`, the stateless revision first, capabilities
     with `extensions`, instructions, caching hints, server info); `-32022`
-    reports the same list;
+    reports the same list, and for a revision supported only through
+    `initialize` says so and adds `data.initializeOnly`;
   - `initialize`, `ping`, `logging/setLevel`, `resources/subscribe` and
     `resources/unsubscribe` are `-32601`;
   - `subscriptions/listen` is `-32601` when the server advertises nothing to
     subscribe to (a deliberate reading of the schema's
     `MethodNotFoundError`), `-32602` without a `notifications` object, and
-    otherwise acknowledged with an empty filter on an SSE stream with
-    keep-alive comments every 15 seconds, which the server ends gracefully
-    (the response to the listen request) after `mcp_listen_max_lifetime_ms`
-    (default 15 minutes) unless the client closes it first; stdio sends the
+    `-32602` when a known member of it has the wrong type, and otherwise
+    acknowledged with an empty filter on an SSE stream with keep-alive
+    comments every 15 seconds, which the server ends gracefully (the
+    response to the listen request) after `mcp_listen_max_lifetime_ms`
+    (default 30 minutes) unless the client closes it first; stdio sends the
     acknowledgement only;
   - results carry `resultType: "complete"`,
     `_meta["io.modelcontextprotocol/serverInfo"]`, and on the cacheable
@@ -57,7 +61,9 @@ catch-all handler, `extensions`), and the new revision. Requires
     nor `null` is `-32603`;
   - `withToolHandlers` checks the `Mcp-Param-*` headers of tools whose input
     schema marks parameters with `x-mcp-header` (`paramHeaderMismatch`,
-    `-32020`);
+    `-32020`); invalid annotations are neither enforced nor published
+    (`headerAnnotationProblems`, `schemaHeaderAnnotationProblems`,
+    `sanitizeHeaderAnnotations`);
   - the error codes the revision forbids are not sent: a handler's `-32002`
     becomes `-32602`, `-32042` and undefined codes from `-32099` to `-32020`
     become `-32603`;
@@ -77,12 +83,14 @@ catch-all handler, `extensions`), and the new revision. Requires
   `0` and `CachePrivate`), sent as `ttlMs` and `cacheScope` on the cacheable
   results of modern requests.
 - `mcp_listen_max_lifetime_ms :: Maybe Int` on `MCPServerState` (default
-  15 minutes, `Nothing` for no limit): the longest a `subscriptions/listen`
+  30 minutes, `Nothing` for no limit): the longest a `subscriptions/listen`
   stream stays open on HTTP.
 - Error helpers in `MCP.Server.Common`: `rpcErrorWithData` (a JSON-RPC error
   with `data`, carried in the new state field `mcp_error_data` together with
-  the code and message it belongs to, and attached by the transports, via
-  `takeErrorData`, only when the request ends with exactly that error),
+  the code and message it belongs to, attached by the transports, via
+  `takeErrorData`, only when the request ends with exactly that error, and
+  cleared at the end of every request step whatever its outcome,
+  `withClearedErrorData`),
   `resourceNotFound` (`-32602` in the modern era, `-32002` in the legacy
   one, both with the URI in `data`), `requireClientCapabilities` and
   `missingClientCapabilities` (`-32021` with `data.requiredCapabilities` in
@@ -294,7 +302,7 @@ catch-all handler, `extensions`), and the new revision. Requires
   `mcp_origin_policy` (`OriginRejectAll`), `mcp_request_context`
   (`Nothing`), `mcp_cache_policy` (`const defaultCachePolicy`),
   `mcp_error_data` (`Nothing`) and `mcp_listen_max_lifetime_ms`
-  (`Just 900000`); `mcp_pending_responses` has a new type (see below).
+  (`Just 1800000`); `mcp_pending_responses` has a new type (see below).
   `initMCPServerState` keeps its arguments and sets the new fields to the
   values shown, and record updates keep compiling. Code that builds the
   record with record syntax adds the five fields; positional construction

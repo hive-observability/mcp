@@ -167,7 +167,9 @@ What a modern client sees:
   (`["2026-07-28", "2025-06-18"]`: the stateless revision, which requests
   name in `_meta`, then the one `initialize` negotiates), the server
   capabilities (with `extensions`), the instructions and the caching hints.
-  The `data.supported` of `-32022` is the same list.
+  The `data.supported` of `-32022` is the same list; when a request names
+  `2025-06-18` in `_meta`, the message says it is supported only through
+  `initialize` and `data.initializeOnly` lists such revisions.
 - **Results** carry `resultType: "complete"`, the server's identity in
   `_meta["io.modelcontextprotocol/serverInfo"]`, and on `server/discover`,
   `tools/list`, `prompts/list`, `resources/list`, `resources/templates/list`
@@ -190,13 +192,20 @@ What a modern client sees:
   request with a `cursor` gets `-32602` (in both eras). Parameters a tool's
   input schema marks with `x-mcp-header` have their `Mcp-Param-*` headers
   checked against the arguments (`-32020` on a mismatch); for a
-  `tools/call` handler of your own, call `paramHeaderMismatch`.
+  `tools/call` handler of your own, call `paramHeaderMismatch`. An
+  annotation that breaks the specification's rules (not an HTTP token, on a
+  parameter that is not `integer`, `string` or `boolean`, not reachable
+  through `properties` alone, or differing from another only in case) is
+  neither enforced nor published; `headerAnnotationProblems tools` lists
+  them, so a test can assert there are none.
 - **Errors** the revision forbids are not sent: a handler's `-32002` becomes
   `-32602`, `-32042` and other undefined codes from `-32099` to `-32020`
   become `-32603`. Use `resourceNotFound uri` for a missing resource (it picks
   the right code per era) and `requireClientCapabilities` /
   `rpcErrorWithData` for errors with `data`; the `data` is attached only to
-  the exact error (code and message) it was set for.
+  the exact error (code and message) it was set for, and is cleared at the
+  end of every request step whatever its outcome, so it never reaches
+  another request.
   `requireClientCapabilities` answers `-32021` in the modern era and
   `-32602`, which `2025-06-18` defines, to a legacy client whose
   capabilities are known (stdio).
@@ -205,12 +214,15 @@ What a modern client sees:
   `resources.subscribe`), `-32601`. This is a deliberate reading of the
   schema's `MethodNotFoundError`, which covers a method "gated behind a
   server capability the server did not advertise". Otherwise a request
-  without a `notifications` object gets `-32602`, and an accepted stream is
+  without a `notifications` object, or with a wrongly typed member of it
+  (`toolsListChanged`, `promptsListChanged`, `resourcesListChanged`:
+  booleans; `resourceSubscriptions`: strings), gets `-32602`, and an
+  accepted stream is
   acknowledged with an empty filter (the library has no way to send change
   notifications yet), kept open with keep-alive comments every 15 seconds,
   and ended gracefully by the server (the JSON-RPC response to the listen
-  request) after `mcp_listen_max_lifetime_ms` (default 15 minutes, `Nothing`
-  for no limit) unless the client closes it first. Each open stream holds a
+  request) after `mcp_listen_max_lifetime_ms` (default 30 minutes, `Nothing`
+  for no limit; clients limit how often they reopen closed streams) unless the client closes it first. Each open stream holds a
   connection and a thread. On stdio only the acknowledgement is sent.
 
 ### Caching hints
@@ -308,6 +320,7 @@ For `2026-07-28` requests, after the path, authentication, `Origin`, method,
 | Request                                                     | Response                                     |
 |-------------------------------------------------------------|----------------------------------------------|
 | `id` is `null`                                              | `400`, `-32600`, without an `id` member      |
+| (any message whose id cannot be read — malformed JSON, a batch, no `method`, a response — sent with `MCP-Protocol-Version: 2026-07-28`) | `400`, without an `id` member |
 | `_meta` without `protocolVersion` (a string)                | `400`, `-32602`                              |
 | `MCP-Protocol-Version` missing or not the `_meta` version; `Mcp-Method` missing or not the method; `Mcp-Name` missing or not the tool / prompt name or resource URI (`tools/call`, `prompts/get`, `resources/read`; `=?base64?...?=` values are decoded first); any of them repeated with different values | `400`, `-32020` |
 | a `tools/call` / `prompts/get` / `resources/read` body without a string `name` / `uri` | `400`, `-32602` |
@@ -321,7 +334,8 @@ For `2026-07-28` requests, after the path, authentication, `Origin`, method,
 | an accepted `subscriptions/listen`                          | `200`, `text/event-stream`: the acknowledgement, keep-alive comments, and the closing response after the maximum lifetime |
 
 Header names are compared case-insensitively, values case-sensitively after
-trimming surrounding whitespace. Notifications are answered with `202` in
+trimming surrounding whitespace. Error messages quote client values
+shortened to 64 characters. Notifications are answered with `202` in
 both revisions.
 
 ### Origin validation
