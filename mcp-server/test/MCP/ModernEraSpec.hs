@@ -46,7 +46,7 @@ import MCP.Server.HTTP.Internal
 import MCP.Server.Modern
 import MCP.StdioIntegration (sendMsg, withStdioServerState)
 import MCP.TestServer (TestUser (..), createTestAppWithJWT, initializeTestState)
-import MCP.TestUtils (createInitializeRequest, createListToolsRequest, createSetLevelRequest)
+import MCP.TestUtils (createCallToolRequest, createInitializeRequest, createListToolsRequest, createSetLevelRequest)
 import Network.HTTP.Types qualified as HTTP
 import Network.Wai (Application)
 import Network.Wai.Test (SResponse (..))
@@ -359,6 +359,12 @@ unitSpec = describe "classification and header values" $ do
                 [ "resultType" .= ("complete" :: Text)
                 , "_meta" .= object ["io.modelcontextprotocol/serverInfo" .= expectedServerInfo]
                 ]
+
+    it "redacts credentials when a modern context is shown" $ do
+        let meta = RequestMeta "2026-07-28" (object []) Nothing Nothing
+            ctx = modernRequestContext meta (Just [("Authorization", "Bearer secret-token"), ("Mcp-Method", "tools/list")])
+        show ctx `shouldNotSatisfy` T.isInfixOf "secret-token" . T.pack
+        show ctx `shouldSatisfy` T.isInfixOf "tools/list" . T.pack
 
     it "maps error codes the revision forbids" $ do
         let code (JSONRPCErrorInfo c _ _) = c
@@ -929,6 +935,36 @@ stdioSpec = describe "stdio transport" $ do
         sendMsg h_write (toJSON createInitializeRequest)
         i <- recv h_read
         (field "result" i >>= field "protocolVersion") `shouldBe` Just "2025-06-18"
+
+    it "keeps modern requests and the legacy session context apart" $ withServer $ \(h_read, h_write, _) -> do
+        let ctx_call i = toJSON (createCallToolRequest i "context-tool" [])
+            modern_ctx i caps = modernReqMeta i "tools/call" ["name" .= ("context-tool" :: Text)] (metaWith caps)
+            sc v k = field "result" v >>= field "structuredContent" >>= field k
+        -- Before initialize: the modern request sees its own _meta.
+        sendMsg h_write (modern_ctx 1 (object ["sampling" .= object []]))
+        m1 <- recv h_read
+        sc m1 "era" `shouldBe` Just "ModernEra"
+        sc m1 "capabilitiesRaw" `shouldBe` Just (object ["sampling" .= object []])
+        -- A legacy initialize establishes the session.
+        sendMsg h_write (toJSON createInitializeRequest)
+        _ <- recv h_read
+        -- A modern request in between does not see the session ...
+        sendMsg h_write (modern_ctx 2 (object []))
+        m2 <- recv h_read
+        sc m2 "era" `shouldBe` Just "ModernEra"
+        sc m2 "protocolVersion" `shouldBe` Just "2026-07-28"
+        sc m2 "capabilitiesRaw" `shouldBe` Just (object [])
+        -- ... and does not change it: the next legacy request sees initialize's.
+        sendMsg h_write (ctx_call 3)
+        l3 <- recv h_read
+        sc l3 "era" `shouldBe` Just "LegacyEra"
+        sc l3 "protocolVersion" `shouldBe` Just "2025-06-18"
+        (sc l3 "capabilitiesRaw" >>= field "roots") `shouldBe` Just (object ["listChanged" .= True])
+        sc l3 "logLevel" `shouldBe` Just Aeson.Null
+        -- And a later modern request still sees only its own _meta.
+        sendMsg h_write (modern_ctx 4 (object ["elicitation" .= object []]))
+        m4 <- recv h_read
+        sc m4 "capabilitiesRaw" `shouldBe` Just (object ["elicitation" .= object []])
 
     it "acknowledges subscriptions/listen" $ withServer $ \(h_read, h_write, _) -> do
         sendMsg h_write (modernReq 5 "subscriptions/listen" ["notifications" .= object ["toolsListChanged" .= True]])
