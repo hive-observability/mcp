@@ -61,20 +61,26 @@ Legacy era (@2025-06-18@):
 
 Modern era (@2026-07-28@), checked in this order:
 
-1. A request id of @null@: @400@, @-32600@.
+1. A request id of @null@: @400@, @-32600@, sent without an @id@ member.
 2. @params._meta@ without @io.modelcontextprotocol\/protocolVersion@ (a
-   string) or @io.modelcontextprotocol\/clientCapabilities@ (an object), or
-   with a malformed @io.modelcontextprotocol\/logLevel@: @400@, @-32602@.
+   string): @400@, @-32602@.
 3. The request headers ('modernHeaderMismatch'): @MCP-Protocol-Version@ must
    equal the @_meta@ version, @Mcp-Method@ the JSON-RPC method, and, for
    @tools\/call@, @prompts\/get@ and @resources\/read@, @Mcp-Name@ the
    tool or prompt name or resource URI (decoded first when it is written as
-   @=?base64?...?=@).  Missing, mismatched or malformed: @400@, @-32020@.
+   @=?base64?...?=@).  Missing, mismatched, malformed, or repeated with
+   different values: @400@, @-32020@ (a body without the string name or
+   URI: @400@, @-32602@).
 4. A protocol version this server does not implement: @400@, @-32022@ with
-   @data.supported@ and @data.requested@.
-5. An @Accept@ header that excludes @application\/json@ (for
+   @data.supported@ and @data.requested@, whatever the rest of @_meta@
+   holds, so that a client probing with a newer version always gets an
+   answer it recognises.
+5. The rest of @_meta@: @io.modelcontextprotocol\/clientCapabilities@
+   missing or not an object, or a malformed
+   @io.modelcontextprotocol\/logLevel@: @400@, @-32602@.
+6. An @Accept@ header that excludes @application\/json@ (for
    @subscriptions\/listen@: @text\/event-stream@): @406@.
-6. The request is processed ('runModernRequest') and answered with a single
+7. The request is processed ('runModernRequest') and answered with a single
    JSON-RPC response, @Content-Type: application\/json@: @200@ for a result
    and for most errors, @404@ for @-32601@ (method not found; this includes
    the methods the revision removed, such as @initialize@ and @ping@),
@@ -126,11 +132,9 @@ import Control.Monad.Except
 import Control.Monad.State.Lazy
 import Data.Aeson (encode, object, toJSON, (.=))
 import Data.Aeson qualified as Aeson
+import Data.Aeson.Key qualified as Key
 import Data.Aeson.KeyMap qualified as KM
-import Data.ByteString qualified as BS
-import Data.ByteString.Base64 qualified as Base64
 import Data.ByteString.Builder qualified as BB
-import Data.ByteString.Char8 qualified as BSC
 import Data.ByteString.Lazy.Char8 qualified as BSL
 import Data.IntMap qualified as IM
 import Data.Maybe (fromMaybe, isJust)
@@ -418,12 +422,14 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
             Just level | level >= Debug -> BSL.putStrLn (prefix <> body)
             _ -> return ()
 
-    -- The MCP-Protocol-Version header, as sent (without surrounding
-    -- whitespace), when it is valid UTF-8.
-    versionHeader :: Maybe Text
-    versionHeader =
-        lookup "MCP-Protocol-Version" mcp_http_headers
-            >>= either (const Nothing) Just . decodeUtf8' . trimOWS
+    -- The MCP-Protocol-Version header (without surrounding whitespace);
+    -- 'Left' when it is malformed or sent more than once with different
+    -- values.
+    versionHeader :: Either Text (Maybe Text)
+    versionHeader = requestHeaderValue False "MCP-Protocol-Version" mcp_http_headers
+
+    modernVersionHeader :: Bool
+    modernVersionHeader = either (const False) (maybe False isModernProtocolVersion) versionHeader
 
     -- A message is modern when its body says so (requestEra), or when the
     -- MCP-Protocol-Version header names a modern revision: such a request
@@ -431,28 +437,43 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
     httpEra :: Text -> Aeson.Value -> ProtocolEra
     httpEra mthd params
         | requestEra mthd params == ModernEra = ModernEra
-        | maybe False isModernProtocolVersion versionHeader = ModernEra
+        | modernVersionHeader = ModernEra
         | otherwise = LegacyEra
 
     -- 2025-06-18: a request with an unsupported MCP-Protocol-Version header
     -- is answered with 400; without the header it is served as before.
     legacyVersionError :: Maybe RequestId -> Maybe MCPHTTPResponse
-    legacyVersionError mb_id = case lookup "MCP-Protocol-Version" mcp_http_headers of
-        Nothing -> Nothing
-        Just raw
-            | Just v <- versionHeader, v `elem` sUPPORTED_LEGACY_PROTOCOL_VERSIONS -> Nothing
+    legacyVersionError mb_id = case versionHeader of
+        Right Nothing -> Nothing
+        Right (Just v)
+            | v `elem` sUPPORTED_LEGACY_PROTOCOL_VERSIONS -> Nothing
             | otherwise ->
                 Just $
-                    jsonError status400 (fromMaybe (RequestId Aeson.Null) mb_id) $
-                        JSONRPCErrorInfo
-                            iNVALID_REQUEST
-                            "Bad Request: unsupported MCP-Protocol-Version header"
-                            ( Just $
-                                object
-                                    [ "supported" .= sUPPORTED_LEGACY_PROTOCOL_VERSIONS
-                                    , "requested" .= either (const (T.pack (show raw))) (\t -> t) (decodeUtf8' raw)
-                                    ]
-                            )
+                    legacyBadRequest
+                        "Bad Request: unsupported MCP-Protocol-Version header"
+                        ( Just $
+                            object
+                                [ "supported" .= sUPPORTED_LEGACY_PROTOCOL_VERSIONS
+                                , "requested" .= v
+                                ]
+                        )
+        Left why -> Just $ legacyBadRequest ("Bad Request: " <> why) Nothing
+      where
+        legacyBadRequest msg err_data =
+            jsonError status400 (fromMaybe (RequestId Aeson.Null) mb_id) $
+                JSONRPCErrorInfo iNVALID_REQUEST msg err_data
+
+    -- A response or error answers a legacy server-to-client request; the
+    -- modern revision has none.
+    answerVersionError :: Maybe MCPHTTPResponse
+    answerVersionError
+        | modernVersionHeader =
+            Just $
+                badRequest
+                    iNVALID_REQUEST
+                    "Bad Request: protocol version 2026-07-28 has no server-to-client requests, so the server expects no responses"
+                    Nothing
+        | otherwise = legacyVersionError Nothing
 
     handleMessage :: JSONRPCMessage -> IO MCPHTTPResponse
     handleMessage = \case
@@ -466,11 +487,11 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
         -- error, wakes the request waiting for it.
         ResponseMessage (JSONRPCResponse jsonrpc answer_id result)
             | jsonrpc /= rPC_VERSION -> return invalidVersion
-            | Just err <- legacyVersionError Nothing -> return err
+            | Just err <- answerVersionError -> return err
             | otherwise -> deliverAnswer answer_id (Right result)
         ErrorMessage (JSONRPCError jsonrpc answer_id err_info)
             | jsonrpc /= rPC_VERSION -> return invalidVersion
-            | Just err <- legacyVersionError Nothing -> return err
+            | Just err <- answerVersionError -> return err
             | otherwise -> deliverAnswer answer_id (Left err_info)
         RequestMessage (JSONRPCRequest jsonrpc req_id method params)
             | jsonrpc /= rPC_VERSION ->
@@ -537,20 +558,27 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
     handleModernRequest :: RequestId -> Text -> Aeson.Value -> IO MCPHTTPResponse
     handleModernRequest req_id@(RequestId raw_id) method params
         | raw_id == Aeson.Null =
+            -- The id could not be used: a modern error then has no id.
             return $
-                badRequest iNVALID_REQUEST "Invalid request ID, must be a string or a number" Nothing
-        | otherwise = case parseRequestMeta params of
-            Left err ->
-                return $
-                    jsonError status400 req_id $
-                        JSONRPCErrorInfo iNVALID_PARAMS ("Invalid params: " <> err) Nothing
-            Right meta
-                | Just msg <- modernHeaderMismatch mcp_http_headers meta method params ->
-                    return $ jsonError status400 req_id $ JSONRPCErrorInfo hEADER_MISMATCH msg Nothing
-                | Just err <- unsupportedVersionError meta ->
+                jsonErrorWithoutId status400 $
+                    JSONRPCErrorInfo iNVALID_REQUEST "Invalid request ID, must be a string or a number" Nothing
+        | otherwise = case requestMetaVersion params of
+            Left err -> return $ invalidMeta err
+            Right version
+                | Just err <- modernHeaderMismatch mcp_http_headers version method params ->
                     return $ jsonError status400 req_id err
-                | not (accepts required_media) -> return (emptyResponse status406 [])
-                | otherwise -> do
+                | Just err <- unsupportedVersionError version ->
+                    return $ jsonError status400 req_id err
+                | otherwise -> case parseRequestMeta params of
+                    Left err -> return $ invalidMeta err
+                    Right meta
+                        | not (accepts required_media) -> return (emptyResponse status406 [])
+                        | otherwise -> runModern meta
+      where
+        invalidMeta err =
+            jsonError status400 req_id $
+                JSONRPCErrorInfo iNVALID_PARAMS ("Invalid params: " <> err) Nothing
+        runModern meta = do
                     outcome <-
                         runHandler (modernRequestContext meta (Just mcp_http_headers)) $
                             runModernRequest method params
@@ -576,7 +604,6 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
                                     MCPHTTPBodySSE $
                                         EventYield (subscriptionAcknowledgement req_id) keepAlive
                                 }
-      where
         required_media
             | method == "subscriptions/listen" = "text" // "event-stream"
             | otherwise = "application" // "json"
@@ -738,8 +765,9 @@ modernErrorStatus (JSONRPCErrorInfo code _ _)
     | otherwise = status200
 
 {- | Check the request headers of a modern request against its body, as the
-Streamable HTTP transport of revision @2026-07-28@ requires, and say what is
-wrong ('Nothing' when they match):
+Streamable HTTP transport of revision @2026-07-28@ requires, given the
+protocol version the body's @_meta@ names.  'Nothing' when they match;
+otherwise the JSON-RPC error to answer with (status @400@):
 
 * @MCP-Protocol-Version@ must be present and equal the @_meta@ protocol
   version;
@@ -747,24 +775,35 @@ wrong ('Nothing' when they match):
 * for @tools\/call@ and @prompts\/get@, @Mcp-Name@ must be present and
   equal @params.name@; for @resources\/read@, @params.uri@.
 
-Header names are compared case-insensitively, values case-sensitively,
-after removing surrounding spaces and tabs.  An @Mcp-Name@ value written as
-@=?base64?...?=@ is decoded first (see 'decodeHeaderValue').  A value with
-characters a header value must not carry, or invalid Base64 in the encoded
-form, is a mismatch too.  The answer to any of these is JSON-RPC error
-@-32020@ ('hEADER_MISMATCH') with status @400@.
+These are answered with @-32020@ ('hEADER_MISMATCH').  A request whose
+body has no string @params.name@ (or @params.uri@) where one is required is
+malformed: @-32602@ ('iNVALID_PARAMS').
 
-The checks run in the order listed.  @Mcp-Param-*@ headers are not checked:
-they belong to tool parameters marked with @x-mcp-header@, and the library
-declares none.
+Header names are compared case-insensitively, values case-sensitively,
+after removing surrounding spaces and tabs (see 'requestHeaderValue').  An
+@Mcp-Name@ value written as @=?base64?...?=@ is decoded first.  A value
+with characters a header value must not carry, invalid Base64 in the
+encoded form, or a header sent more than once with different values is a
+mismatch too.
+
+The checks run in the order listed.  @Mcp-Param-*@ headers belong to tool
+parameters marked with @x-mcp-header@; 'withToolHandlers' checks them
+against the called tool's schema (see 'paramHeaderMismatch').
 -}
-modernHeaderMismatch :: RequestHeaders -> RequestMeta -> Text -> Aeson.Value -> Maybe Text
-modernHeaderMismatch hdrs meta mthd params =
-    check "MCP-Protocol-Version" False (Just (meta_protocol_version meta))
-        <|> check "Mcp-Method" False (Just mthd)
+modernHeaderMismatch :: RequestHeaders -> Text -> Text -> Aeson.Value -> Maybe JSONRPCErrorInfo
+modernHeaderMismatch hdrs version mthd params =
+    check "MCP-Protocol-Version" False version
+        <|> check "Mcp-Method" False mthd
         <|> case nameMember of
-            Just member -> check "Mcp-Name" True (bodyString member)
             Nothing -> Nothing
+            Just member -> case bodyString member of
+                Nothing ->
+                    Just $
+                        JSONRPCErrorInfo
+                            iNVALID_PARAMS
+                            ("Invalid params: params." <> member <> " must be a string")
+                            Nothing
+                Just body_value -> check "Mcp-Name" True body_value
   where
     nameMember = case mthd of
         "tools/call" -> Just "name"
@@ -772,51 +811,25 @@ modernHeaderMismatch hdrs meta mthd params =
         "resources/read" -> Just "uri"
         _ -> Nothing
     bodyString member = case params of
-        Aeson.Object o | Just (Aeson.String v) <- KM.lookup member o -> Just v
+        Aeson.Object o | Just (Aeson.String v) <- KM.lookup (Key.fromText member) o -> Just v
         _ -> Nothing
 
-    check :: Text -> Bool -> Maybe Text -> Maybe Text
-    check name encoded body_value = case lookup (fromString (T.unpack name)) hdrs of
-        Nothing -> Just ("Header mismatch: required header " <> name <> " is missing")
-        Just raw -> case decodeHeaderValue encoded raw of
-            Left why -> Just ("Header mismatch: " <> name <> " header " <> why)
-            Right hv
-                | Just hv == body_value -> Nothing
-                | otherwise ->
-                    Just $
-                        "Header mismatch: "
-                            <> name
-                            <> " header value '"
-                            <> hv
-                            <> "' does not match body value '"
-                            <> fromMaybe "" body_value
-                            <> "'"
+    mismatch msg = Just (JSONRPCErrorInfo hEADER_MISMATCH ("Header mismatch: " <> msg) Nothing)
 
-{- | The value of a request header as text, after removing surrounding
-spaces and tabs.  It must consist of visible ASCII characters, spaces and
-tabs.  When the 'Bool' is 'True' and the value is written in the Base64
-sentinel form of revision @2026-07-28@, @=?base64?{Base64}?=@ (markers
-lowercase, as sent), the Base64 part is decoded (it must be valid, padded
-Base64 of UTF-8 text).  'Left' says what is wrong.
--}
-decodeHeaderValue :: Bool -> BS.ByteString -> Either Text Text
-decodeHeaderValue encoded raw0
-    | not (BS.all allowed raw) = Left "contains invalid characters"
-    | encoded
-    , Just inner <- BS.stripPrefix "=?base64?" raw >>= BS.stripSuffix "?=" =
-        case Base64.decode inner of
-            Left _ -> Left "is not valid Base64"
-            Right bytes -> either (const (Left "is not valid UTF-8")) Right (decodeUtf8' bytes)
-    | otherwise = either (const (Left "is not valid UTF-8")) Right (decodeUtf8' raw)
-  where
-    raw = trimOWS raw0
-    allowed c = (c >= 0x20 && c <= 0x7e) || c == 0x09
-
--- | Remove leading and trailing spaces and tabs (HTTP optional whitespace).
-trimOWS :: BS.ByteString -> BS.ByteString
-trimOWS = BSC.dropWhileEnd isOWS . BSC.dropWhile isOWS
-  where
-    isOWS c = c == ' ' || c == '\t'
+    check :: Text -> Bool -> Text -> Maybe JSONRPCErrorInfo
+    check name encoded body_value = case requestHeaderValue encoded (fromString (T.unpack name)) hdrs of
+        Left why -> mismatch why
+        Right Nothing -> mismatch ("required header " <> name <> " is missing")
+        Right (Just hv)
+            | hv == body_value -> Nothing
+            | otherwise ->
+                mismatch $
+                    name
+                        <> " header value '"
+                        <> hv
+                        <> "' does not match body value '"
+                        <> body_value
+                        <> "'"
 
 {- | The t'RequestContext' of a legacy-era request to an HTTP transport, from
 its headers: all of them in 'request_http_headers', and the value of the
@@ -853,6 +866,19 @@ jsonResponse status msg =
 -- | A JSON-RPC error for the given request as an @application\/json@ body.
 jsonError :: Status -> RequestId -> JSONRPCErrorInfo -> MCPHTTPResponse
 jsonError status req_id = jsonResponse status . ErrorMessage . JSONRPCError rPC_VERSION req_id
+
+{- | A JSON-RPC error without an @id@ member, as revision @2026-07-28@ sends
+it when the request's id could not be used (its schema makes @id@
+optional for exactly that case).
+-}
+jsonErrorWithoutId :: Status -> JSONRPCErrorInfo -> MCPHTTPResponse
+jsonErrorWithoutId status info =
+    MCPHTTPResponse
+        { mcp_http_status = status
+        , mcp_http_response_headers = [(hContentType, "application/json")]
+        , mcp_http_response_body =
+            MCPHTTPBodyBytes $ encode $ object ["jsonrpc" .= rPC_VERSION, "error" .= info]
+        }
 
 emptyResponse :: Status -> ResponseHeaders -> MCPHTTPResponse
 emptyResponse status hdrs = MCPHTTPResponse status hdrs MCPHTTPBodyEmpty

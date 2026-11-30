@@ -60,6 +60,7 @@ module MCP.Server.Modern (
 
     -- * Per-request metadata
     RequestMeta (..),
+    requestMetaVersion,
     parseRequestMeta,
     modernRequestContext,
     unsupportedVersionError,
@@ -136,6 +137,27 @@ data RequestMeta = RequestMeta
     }
     deriving (Show, Eq)
 
+{- | The protocol version a modern request names in
+@_meta[\"io.modelcontextprotocol\/protocolVersion\"]@.  It is read before
+anything else, because the header checks compare with it and an unsupported
+version must be answered with @-32022@ whatever the rest of @_meta@ looks
+like.  'Left' when params, @_meta@ or the member are missing or not of the
+right type (answered with @-32602@).
+-}
+requestMetaVersion :: Aeson.Value -> Either Text Text
+requestMetaVersion params = do
+    meta <- case params of
+        Aeson.Object o -> case KM.lookup "_meta" o of
+            Just (Aeson.Object m) -> Right m
+            Just _ -> Left "params._meta must be an object"
+            Nothing -> Left "Missing params._meta"
+        Aeson.Null -> Left "Missing params._meta"
+        _ -> Left "params must be an object"
+    case KM.lookup (Key.fromText mETA_PROTOCOL_VERSION) meta of
+        Just (Aeson.String v) -> Right v
+        Just _ -> Left ("_meta." <> mETA_PROTOCOL_VERSION <> " must be a string")
+        Nothing -> Left ("Missing _meta." <> mETA_PROTOCOL_VERSION)
+
 {- | Read the protocol members of a modern request's @_meta@ from its params.
 'Left' says what is missing or malformed; such a request is answered with
 @-32602@ (invalid params), on HTTP with status @400@.
@@ -199,8 +221,8 @@ modernRequestContext RequestMeta{..} hdrs =
 in 'sUPPORTED_MODERN_PROTOCOL_VERSIONS', otherwise 'Nothing'.  On HTTP it is
 sent with status @400@.
 -}
-unsupportedVersionError :: RequestMeta -> Maybe JSONRPCErrorInfo
-unsupportedVersionError RequestMeta{meta_protocol_version = v}
+unsupportedVersionError :: Text -> Maybe JSONRPCErrorInfo
+unsupportedVersionError v
     | isModernProtocolVersion v = Nothing
     | otherwise =
         Just $

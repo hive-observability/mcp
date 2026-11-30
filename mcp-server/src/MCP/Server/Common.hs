@@ -56,6 +56,10 @@ module MCP.Server.Common (
     withRequestContext,
     takeErrorData,
 
+    -- * HTTP header values
+    requestHeaderValue,
+    decodeHeaderValue,
+
     -- * Type families
     MCPHandlerState,
     MCPHandlerUser,
@@ -80,6 +84,8 @@ import Data.Aeson (Value, fromJSON, object, toJSON)
 import Data.Aeson qualified as Aeson
 import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString qualified as BS
+import Data.ByteString.Base64 qualified as Base64
+import Data.ByteString.Char8 qualified as BSC
 import Data.CaseInsensitive qualified as CI
 import Data.IntMap (IntMap)
 import Data.IntMap qualified as IM
@@ -92,7 +98,8 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import MCP.Protocol
 import MCP.Types
-import Network.HTTP.Types (RequestHeaders)
+import Data.Text.Encoding (decodeUtf8', decodeUtf8Lenient)
+import Network.HTTP.Types (HeaderName, RequestHeaders)
 
 {- | Result of processing an MCP request.
 
@@ -636,6 +643,54 @@ withRequestContext ctx action = do
     res <- action
     modify $ \st -> st{mcp_request_context = previous}
     return res
+
+{- | The value of a request header, for the request-metadata headers of
+revision @2026-07-28@ (@MCP-Protocol-Version@, @Mcp-Method@, @Mcp-Name@,
+@Mcp-Param-*@).  The name is compared case-insensitively.  Every occurrence
+of the header is decoded with 'decodeHeaderValue'; the result is
+
+* @'Right' 'Nothing'@ when the header is absent;
+* @'Right' ('Just' value)@ when every occurrence decodes to the same value;
+* 'Left' with what is wrong when an occurrence is malformed, or when the
+  header occurs more than once with different values: an intermediary that
+  reads another occurrence (or the comma-joined list) than the server would
+  otherwise route on a value the server never checked.
+-}
+requestHeaderValue :: Bool -> HeaderName -> RequestHeaders -> Either Text (Maybe Text)
+requestHeaderValue encoded name hdrs =
+    case [v | (n, v) <- hdrs, n == name] of
+        [] -> Right Nothing
+        raws -> do
+            vals <- traverse decodeOne raws
+            case vals of
+                (v : rest)
+                    | all (== v) rest -> Right (Just v)
+                    | otherwise -> Left (name_text <> " header occurs more than once with different values")
+                [] -> Right Nothing
+  where
+    name_text = decodeUtf8Lenient (CI.original name)
+    decodeOne raw = either (\why -> Left (name_text <> " header " <> why)) Right (decodeHeaderValue encoded raw)
+
+{- | The value of a request header as text, after removing surrounding
+spaces and tabs.  It must consist of visible ASCII characters, spaces and
+tabs.  When the 'Bool' is 'True' and the value is written in the Base64
+sentinel form of revision @2026-07-28@, @=?base64?{Base64}?=@ (markers
+lowercase, as sent), the Base64 part is decoded (it must be valid, padded
+Base64 of UTF-8 text).  'Left' says what is wrong.
+-}
+decodeHeaderValue :: Bool -> BS.ByteString -> Either Text Text
+decodeHeaderValue encoded raw0
+    | not (BS.all allowed raw) = Left "contains invalid characters"
+    | encoded
+    , Just inner <- BS.stripPrefix "=?base64?" raw >>= BS.stripSuffix "?=" =
+        case Base64.decode inner of
+            Left _ -> Left "is not valid Base64"
+            Right bytes -> either (const (Left "is not valid UTF-8")) Right (decodeUtf8' bytes)
+    | otherwise = either (const (Left "is not valid UTF-8")) Right (decodeUtf8' raw)
+  where
+    raw = BSC.dropWhileEnd isOWS (BSC.dropWhile isOWS raw0)
+    isOWS c = c == ' ' || c == '\t'
+    allowed c = (c >= 0x20 && c <= 0x7e) || c == 0x09
 
 {- | Type family used to configure the handler state threaded through 'MCPServerT'.
 Users must provide a type instance before using the MCP server, e.g.

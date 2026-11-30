@@ -139,9 +139,7 @@ serveStdio h_in h_out initial_state = do
                         else case requestEra method params of
                             -- A modern request never reads or writes the
                             -- session context: its context is its _meta.
-                            ModernEra -> do
-                                processModern state_ref req_id method params
-                                finalize state_ref
+                            ModernEra -> processModern state_ref req_id method params
                             LegacyEra -> do
                                 processLegacy session_ref state_ref req_id method params
                                 finalize state_ref
@@ -178,28 +176,42 @@ serveStdio h_in h_out initial_state = do
                 writeMsg $ ErrorMessage $ JSONRPCError rPC_VERSION req_id err_info
             Right (final_res, final_data) -> writeResult req_id final_res final_data
 
-    -- | A modern (stateless, 2026-07-28) request.
+    -- | A modern (stateless, 2026-07-28) request.  Checked in the order of
+    -- the HTTP transport (without the headers): the protocol version member,
+    -- whether the version is supported, the rest of _meta.  Only a request
+    -- that passes reaches the handlers, and only then does the finalize hook
+    -- run (as on HTTP).
     processModern :: IORef MCPServerState -> RequestId -> Text -> Aeson.Value -> IO ()
     processModern state_ref req_id@(RequestId raw_id) method params
         | raw_id == Aeson.Null =
-            writeError req_id $
-                JSONRPCErrorInfo iNVALID_REQUEST "Invalid request ID, must be a string or a number" Nothing
-        | otherwise = case parseRequestMeta params of
-            Left err -> writeError req_id $ JSONRPCErrorInfo iNVALID_PARAMS ("Invalid params: " <> err) Nothing
-            Right meta -> case unsupportedVersionError meta of
-                Just err -> writeError req_id err
-                Nothing -> do
-                    cur_st <- readIORef state_ref
-                    (outcome, new_st) <-
-                        flip runStateT cur_st $
-                            withRequestContext (modernRequestContext meta Nothing) $
-                                runModernRequest method params
-                    writeIORef state_ref new_st
-                    case outcome of
-                        ModernReply (Right v) ->
-                            writeMsg $ ResponseMessage $ JSONRPCResponse rPC_VERSION req_id v
-                        ModernReply (Left err) -> writeError req_id err
-                        ModernListen -> writeMsg (subscriptionAcknowledgement req_id)
+            -- The id could not be used: a modern error then has no id.
+            writeJSON $
+                Aeson.object
+                    [ "jsonrpc" Aeson..= rPC_VERSION
+                    , "error"
+                        Aeson..= JSONRPCErrorInfo iNVALID_REQUEST "Invalid request ID, must be a string or a number" Nothing
+                    ]
+        | otherwise = case requestMetaVersion params of
+            Left err -> invalidMeta err
+            Right version
+                | Just err <- unsupportedVersionError version -> writeError req_id err
+                | otherwise -> case parseRequestMeta params of
+                    Left err -> invalidMeta err
+                    Right meta -> do
+                        cur_st <- readIORef state_ref
+                        (outcome, new_st) <-
+                            flip runStateT cur_st $
+                                withRequestContext (modernRequestContext meta Nothing) $
+                                    runModernRequest method params
+                        writeIORef state_ref new_st
+                        case outcome of
+                            ModernReply (Right v) ->
+                                writeMsg $ ResponseMessage $ JSONRPCResponse rPC_VERSION req_id v
+                            ModernReply (Left err) -> writeError req_id err
+                            ModernListen -> writeMsg (subscriptionAcknowledgement req_id)
+                        finalize state_ref
+      where
+        invalidMeta err = writeError req_id $ JSONRPCErrorInfo iNVALID_PARAMS ("Invalid params: " <> err) Nothing
 
     writeError :: RequestId -> JSONRPCErrorInfo -> IO ()
     writeError req_id = writeMsg . ErrorMessage . JSONRPCError rPC_VERSION req_id
@@ -282,7 +294,10 @@ serveStdio h_in h_out initial_state = do
         other -> return (Right other)
 
     writeMsg :: JSONRPCMessage -> IO ()
-    writeMsg msg = do
+    writeMsg = writeJSON . Aeson.toJSON
+
+    writeJSON :: Aeson.Value -> IO ()
+    writeJSON msg = do
         BSL.hPut h_out (encode msg)
         BSL.hPut h_out "\n"
         hFlush h_out

@@ -596,7 +596,48 @@ httpSpec t = describe (transport_name t) $ around (withModern t) $ do
             resp <- postWith env (modernHeaders "tools/list" Nothing) req
             errorCodeOf 400 (num 25) resp `shouldReturn` hEADER_MISMATCH
 
-    describe "protocol version" $
+    describe "repeated headers" $ do
+        let call_req = modernReq 26 "tools/call" ["name" .= ("echo" :: Text), "arguments" .= object ["message" .= ("x" :: Text)]]
+            without names = filter ((`notElem` names) . fst)
+        it "rejects Mcp-Name sent twice with different values" $ \env -> do
+            resp <- postWith env (modernHeaders "tools/call" (Just "echo") <> [("Mcp-Name", "add")]) call_req
+            errorCodeOf 400 (num 26) resp `shouldReturn` hEADER_MISMATCH
+        it "rejects Mcp-Method sent twice with different values" $ \env -> do
+            resp <- postWith env (modernHeaders "tools/call" (Just "echo") <> [("mcp-method", "tools/list")]) call_req
+            errorCodeOf 400 (num 26) resp `shouldReturn` hEADER_MISMATCH
+        it "rejects MCP-Protocol-Version sent twice with different values" $ \env -> do
+            resp <- postWith env (modernHeaders "tools/call" (Just "echo") <> [("MCP-Protocol-Version", "2025-06-18")]) call_req
+            errorCodeOf 400 (num 26) resp `shouldReturn` hEADER_MISMATCH
+        it "accepts a header repeated with the same value" $ \env -> do
+            _ <- expectResult =<< postWith env (modernHeaders "tools/call" (Just "echo") <> [("Mcp-Name", " echo"), ("Mcp-Name", "=?base64?ZWNobw==?=")]) call_req
+            pure ()
+        it "rejects conflicting version headers on a legacy request" $ \env -> do
+            let hdrs = without ["MCP-Protocol-Version", "Mcp-Method"] (modernHeaders "tools/list" Nothing)
+                        <> [("MCP-Protocol-Version", "2025-06-18"), ("MCP-Protocol-Version", "2026-07-28")]
+            resp <- postWith env hdrs (toJSON (createListToolsRequest 27))
+            errorCodeOf 400 (num 27) resp `shouldReturn` iNVALID_REQUEST
+
+    describe "malformed bodies" $ do
+        it "answers a tools/call without a string name with -32602" $ \env -> do
+            resp <- postWith env (modernHeaders "tools/call" (Just "echo")) (modernReq 28 "tools/call" ["name" .= (5 :: Int)])
+            errorCodeOf 400 (num 28) resp `shouldReturn` iNVALID_PARAMS
+        it "answers a resources/read without a uri with -32602" $ \env -> do
+            resp <- postWith env (modernHeaders "resources/read" (Just "res://known")) (modernReq 29 "resources/read" [])
+            errorCodeOf 400 (num 29) resp `shouldReturn` iNVALID_PARAMS
+        it "answers a POSTed response with a modern header accurately" $ \env -> do
+            let answer = object ["jsonrpc" .= ("2.0" :: Text), "id" .= (1 :: Int), "result" .= object []]
+            resp <- postWith env (modernHeaders "tools/list" Nothing) answer
+            (code, e) <- expectError 400 Aeson.Null resp
+            code `shouldBe` iNVALID_REQUEST
+            (KM.lookup "message" e >>= \case Aeson.String m -> Just ("no server-to-client requests" `T.isInfixOf` m); _ -> Nothing)
+                `shouldBe` Just True
+
+    describe "protocol version" $ do
+        it "answers an unsupported version with -32022 even when the rest of _meta is incomplete" $ \env -> do
+            let meta = object ["io.modelcontextprotocol/protocolVersion" .= ("2099-01-01" :: Text)]
+                hdrs = filter ((/= "MCP-Protocol-Version") . fst) (modernHeaders "tools/list" Nothing) <> [("MCP-Protocol-Version", "2099-01-01")]
+            resp <- postWith env hdrs (modernReqMeta 31 "tools/list" [] meta)
+            errorCodeOf 400 (num 31) resp `shouldReturn` uNSUPPORTED_PROTOCOL_VERSION
         it "answers an unsupported version with -32022, supported and requested" $ \env -> do
             let meta = object ["io.modelcontextprotocol/protocolVersion" .= ("2099-01-01" :: Text), "io.modelcontextprotocol/clientCapabilities" .= object []]
                 hdrs = filter ((/= "MCP-Protocol-Version") . fst) (modernHeaders "tools/list" Nothing) <> [("MCP-Protocol-Version", "2099-01-01")]
@@ -631,7 +672,11 @@ httpSpec t = describe (transport_name t) $ around (withModern t) $ do
         it "rejects a null id" $ \env -> do
             let req = object ["jsonrpc" .= ("2.0" :: Text), "id" .= Aeson.Null, "method" .= ("tools/list" :: Text), "params" .= object ["_meta" .= metaWith (object [])]]
             resp <- postWith env (modernHeaders "tools/list" Nothing) req
-            errorCodeOf 400 Aeson.Null resp `shouldReturn` iNVALID_REQUEST
+            statusOf resp `shouldBe` 400
+            body <- bodyJSON resp
+            -- The id could not be used, so the 2026-07-28 error has none.
+            field "id" body `shouldBe` Nothing
+            (field "error" body >>= field "code") `shouldBe` Just (num iNVALID_REQUEST)
 
     describe "methods" $ do
         it "answers an unknown method with 404 and -32601" $ \env -> do
@@ -927,6 +972,12 @@ stdioSpec = describe "stdio transport" $ do
         (code_of <$> recv h_read) `shouldReturn` Just (num iNVALID_PARAMS)
         sendMsg h_write (modernReqMeta 2 "tools/list" [] (object ["io.modelcontextprotocol/protocolVersion" .= ("2099-01-01" :: Text), "io.modelcontextprotocol/clientCapabilities" .= object []]))
         (code_of <$> recv h_read) `shouldReturn` Just (num uNSUPPORTED_PROTOCOL_VERSION)
+        sendMsg h_write (modernReqMeta 21 "tools/list" [] (object ["io.modelcontextprotocol/protocolVersion" .= ("2099-01-01" :: Text)]))
+        (code_of <$> recv h_read) `shouldReturn` Just (num uNSUPPORTED_PROTOCOL_VERSION)
+        sendMsg h_write (object ["jsonrpc" .= ("2.0" :: Text), "id" .= Aeson.Null, "method" .= ("tools/list" :: Text), "params" .= object ["_meta" .= metaWith (object [])]])
+        nid <- recv h_read
+        field "id" nid `shouldBe` Nothing
+        code_of nid `shouldBe` Just (num iNVALID_REQUEST)
         sendMsg h_write (modernReq 3 "ping" [])
         (code_of <$> recv h_read) `shouldReturn` Just (num mETHOD_NOT_FOUND)
         sendMsg h_write (modernReq 4 "tools/call" ["name" .= ("ask-tool" :: Text)])
