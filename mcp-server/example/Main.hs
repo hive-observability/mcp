@@ -58,7 +58,8 @@ This single-file example covers every major capability of the library:
   ('requireClientCapabilities').
 * __Caching hints__ — results that revision @2026-07-28@ calls cacheable
   (lists, @resources\/read@, @server\/discover@) tell clients they stay
-  fresh for five minutes ('mcp_cache_ttl_ms').
+  fresh for five minutes ('mcp_cache_policy'), the lists for every user
+  and resource contents only for the same caller.
 
 = Architecture overview
 
@@ -561,15 +562,17 @@ main = do
 -- | Settings every mode shares: debug logging of requests and responses,
 -- and caching hints for the results revision @2026-07-28@ calls cacheable.
 -- The example's tools, resources and prompts do not change while it runs,
--- so clients may keep them for five minutes.  They are the same for every
--- user, so 'CachePublic' would be correct too; 'CachePrivate' (the default)
--- is the safe choice when lists or resources depend on the caller.
+-- so clients may keep them for five minutes.  The lists are the same for
+-- every user ('CachePublic'); resource contents are kept private, the safe
+-- choice when they could depend on the caller.
 withServerSettings :: MCPServerState -> MCPServerState
 withServerSettings st =
     st
         { mcp_log_level = Just Debug
-        , mcp_cache_ttl_ms = 300000
-        , mcp_cache_scope = CachePrivate
+        , mcp_cache_policy = \rpc_method ->
+            if rpc_method == "resources/read"
+                then CachePolicy 300000 CachePrivate
+                else CachePolicy 300000 CachePublic
         }
 
 -- | Run in stdio transport mode.

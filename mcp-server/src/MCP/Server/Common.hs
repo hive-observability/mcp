@@ -43,6 +43,8 @@ module MCP.Server.Common (
     -- * Server state
     MCPServerState (..),
     initMCPServerState,
+    CachePolicy (..),
+    defaultCachePolicy,
 
     -- * Origin policy
     OriginPolicy (..),
@@ -238,9 +240,11 @@ data ProcessHandlers
     same post-processing as the built-in results: in the 'LegacyEra' the
     @_meta@ objects of a result are flattened by 'recurReplaceMeta'; in the
     'ModernEra' @_meta@ is kept, and @resultType@, the caching hints (for
-    the cacheable methods) and the server info are added only where the
-    result does not set them, so an extension method can answer with its
-    own @ttlMs@, @cacheScope@ or @resultType@ (e.g. @\"task\"@).  It may
+    the cacheable methods, from 'mcp_cache_policy') and the server info are
+    added only where the result does not set them.  As its result is raw
+    JSON, an extension method can answer with its own @ttlMs@,
+    @cacheScope@ or @resultType@ (e.g. @\"task\"@); the typed results of the
+    other handlers have no such fields.  It may
     return 'ProcessClientInput' (legacy era only, see there).
     'getCurrentUser' and 'getRequestContext' work as in any handler; the
     request context tells the era and, in the modern era, the client's
@@ -425,11 +429,11 @@ Creates a new server state with:
 Everything else starts empty (no client capabilities, no request context);
 in particular 'mcp_origin_policy' is 'OriginRejectAll' (a request that
 carries an @Origin@ header is refused), and the caching hints of revision
-@2026-07-28@ are @ttlMs: 0@ ('mcp_cache_ttl_ms') and @cacheScope:
-\"private\"@ ('mcp_cache_scope').  Set further fields with a record
-update, e.g.
+@2026-07-28@ are @ttlMs: 0@ and @cacheScope: \"private\"@ for every method
+('mcp_cache_policy' is @const 'defaultCachePolicy'@).  Set further fields
+with a record update, e.g.
 @(initMCPServerState ...){mcp_origin_policy = OriginAllow loopbackOrigin}@
-or @(initMCPServerState ...){mcp_cache_ttl_ms = 300000}@.
+or @(initMCPServerState ...){mcp_cache_policy = const (CachePolicy 300000 CachePublic)}@.
 -}
 initMCPServerState ::
     -- | Initial handler state
@@ -464,10 +468,31 @@ initMCPServerState init_state handler_init handler_finalize server_caps impl ins
         , mcp_instructions = instructions
         , mcp_process_handlers = handlers
         , mcp_origin_policy = OriginRejectAll
-        , mcp_cache_ttl_ms = 0
-        , mcp_cache_scope = CachePrivate
+        , mcp_cache_policy = const defaultCachePolicy
         , mcp_error_data = Nothing
         }
+
+{- | The caching hints of one method's results (revision @2026-07-28@), see
+'mcp_cache_policy'.
+-}
+data CachePolicy = CachePolicy
+    { cache_ttl_ms :: Int
+    -- ^ @ttlMs@: how long, in milliseconds, a client may consider the result
+    -- fresh (negative values are sent as @0@)
+    , cache_scope :: CacheScope
+    -- ^ @cacheScope@: who may cache it; 'CachePublic' only when the result
+    -- is the same for every user
+    }
+    deriving (Show, Eq)
+
+{- | @ttlMs: 0@ (\"immediately stale\") and @cacheScope: \"private\"@: what
+clients assume for a server that sends no hints.  The library cannot know
+how often an application's lists and resources change and cannot notify
+clients when they do, and a private scope keeps caches from being shared
+across authorization contexts.
+-}
+defaultCachePolicy :: CachePolicy
+defaultCachePolicy = CachePolicy{cache_ttl_ms = 0, cache_scope = CachePrivate}
 
 {- | Which @Origin@ header values the HTTP transports accept.  Browsers send
 @Origin@ with every cross-origin request (and with @POST@ requests in
@@ -945,22 +970,25 @@ data MCPServerState = MCPServerState
     -- (non-browser clients) is never affected.  'initMCPServerState' sets
     -- 'OriginRejectAll'.  On the authenticated transport authentication is
     -- checked first.  The stdio transport ignores this field.
-    , mcp_cache_ttl_ms :: Int
-    -- ^ The @ttlMs@ caching hint (milliseconds, @>= 0@) the server adds to
-    -- the results revision @2026-07-28@ calls cacheable: @server\/discover@,
+    , mcp_cache_policy :: Text -> CachePolicy
+    -- ^ The caching hints (@ttlMs@, @cacheScope@) of the results revision
+    -- @2026-07-28@ calls cacheable, by method: @server\/discover@,
     -- @tools\/list@, @prompts\/list@, @resources\/list@,
-    -- @resources\/templates\/list@ and @resources\/read@.  A result that
-    -- already carries @ttlMs@ keeps its own.  'initMCPServerState' sets @0@
-    -- (\"immediately stale\"): what clients assume for a server that sends no
-    -- hint, because the library cannot know how often an application's
-    -- lists and resources change and has no way to notify clients when they
-    -- do.  Raise it when they are static, e.g. @300000@ for five minutes.
-    -- Legacy-era results never carry it.
-    , mcp_cache_scope :: CacheScope
-    -- ^ The @cacheScope@ caching hint added next to 'mcp_cache_ttl_ms'.
-    -- 'initMCPServerState' sets 'CachePrivate': results may then only be
-    -- reused within one authorization context.  Set 'CachePublic' only when
-    -- the cacheable results are the same for every user.
+    -- @resources\/templates\/list@ and @resources\/read@ (it is asked
+    -- only for those).  For example, lists the same for every user and
+    -- reads that depend on the caller:
+    --
+    -- @
+    -- mcp_cache_policy = \\m -> if m == \"resources\/read\"
+    --     then CachePolicy 60000 CachePrivate
+    --     else CachePolicy 300000 CachePublic
+    -- @
+    --
+    -- 'initMCPServerState' sets @const 'defaultCachePolicy'@.  The typed
+    -- results of the built-in handlers (e.g. t'ListToolsResult') have no
+    -- @ttlMs@ or @cacheScope@ field, so this policy is how they get their
+    -- hints; only a raw result of the 'fallbackHandler' can carry hints of
+    -- its own, which are then kept.  Legacy-era results never carry them.
     , mcp_error_data :: Maybe (Int, Text, Aeson.Value)
     -- ^ The @data@ member set by 'rpcErrorWithData' (and the helpers built
     -- on it), together with the code and message of the error it belongs

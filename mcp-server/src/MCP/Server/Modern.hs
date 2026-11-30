@@ -42,11 +42,11 @@ with it instead of being taken for a legacy one.
   server advertises nothing a client could subscribe to, otherwise an
   acknowledgement that promises no notification types (the library has no
   way to send change notifications), see 'ModernOutcome'.
-* Every result carries @resultType: \"complete\"@ (unless the handler set
-  another), the cacheable ones @ttlMs@ and @cacheScope@ (unless the handler
-  set them), and @_meta[\"io.modelcontextprotocol\/serverInfo\"]@ (unless
-  the handler set it); @_meta@ objects are sent as @_meta@
-  ('modernResultValue').
+* Every result carries @resultType: \"complete\"@, the cacheable ones
+  @ttlMs@ and @cacheScope@ (from 'mcp_cache_policy'), and
+  @_meta[\"io.modelcontextprotocol\/serverInfo\"]@, each unless the result
+  already has it (only a raw result of the 'fallbackHandler' can carry the
+  first three); @_meta@ objects are sent as @_meta@ ('modernResultValue').
 * Error codes the revision forbids are not sent ('modernErrorInfo').
 * A handler that asks the client for input ('ProcessClientInput') gets an
   error instead of a server-to-client request: this revision has no such
@@ -353,15 +353,16 @@ caching hints of the server state.
 -}
 discoverResult :: MCPServerState -> DiscoverResult
 discoverResult st =
-    DiscoverResult
-        { supportedVersions = sUPPORTED_PROTOCOL_VERSIONS
-        , capabilities = mcp_server_capabilities st
-        , instructions = mcp_instructions st
-        , resultType = "complete"
-        , ttlMs = max 0 (mcp_cache_ttl_ms st)
-        , cacheScope = mcp_cache_scope st
-        , _meta = Nothing
-        }
+    let policy = mcp_cache_policy st "server/discover"
+     in DiscoverResult
+            { supportedVersions = sUPPORTED_PROTOCOL_VERSIONS
+            , capabilities = mcp_server_capabilities st
+            , instructions = mcp_instructions st
+            , resultType = "complete"
+            , ttlMs = max 0 (cache_ttl_ms policy)
+            , cacheScope = cache_scope policy
+            , _meta = Nothing
+            }
 
 {- | The first message of a @subscriptions\/listen@ stream: a
 @notifications\/subscriptions\/acknowledged@ notification for the request
@@ -385,12 +386,14 @@ subscriptionAcknowledgement (RequestId sub_id) =
 
 {- | Post-process the result of a modern request for the given method.  A
 JSON @null@ result becomes @{}@; for an object result the library adds,
-only where the handler has not set them:
+only where the result does not have them (only a raw result of the
+'fallbackHandler' can have the first two; the typed results of the
+built-in handlers have no such fields):
 
 * @resultType: \"complete\"@;
 * for a method in 'cacheableMethods' whose result is complete:
-  @ttlMs@ ('mcp_cache_ttl_ms', at least @0@) and @cacheScope@
-  ('mcp_cache_scope');
+  @ttlMs@ and @cacheScope@ from @'mcp_cache_policy' method@ (@ttlMs@ at
+  least @0@);
 * @_meta[\"io.modelcontextprotocol\/serverInfo\"]@ ('mcp_implementation'),
   creating @_meta@ when there is none (a @_meta@ that is not an object is
   left alone).
@@ -407,8 +410,8 @@ modernResultValue st mthd = \case
             complete = KM.lookup "resultType" with_type == Just "complete"
             with_cache
                 | complete && mthd `Set.member` cacheableMethods =
-                    KM.insertWith keepOld "ttlMs" (toJSON (max 0 (mcp_cache_ttl_ms st))) $
-                        KM.insertWith keepOld "cacheScope" (toJSON (mcp_cache_scope st)) with_type
+                    KM.insertWith keepOld "ttlMs" (toJSON (max 0 (cache_ttl_ms policy))) $
+                        KM.insertWith keepOld "cacheScope" (toJSON (cache_scope policy)) with_type
                 | otherwise = with_type
             server_info = toJSON (mcp_implementation st)
             info_key = Key.fromText mETA_SERVER_INFO
@@ -420,6 +423,7 @@ modernResultValue st mthd = \case
          in Aeson.Object with_meta
     other -> other
   where
+    policy = mcp_cache_policy st mthd
     keepOld _new old = old
 
 {- | Make a handler's JSON-RPC error fit revision @2026-07-28@, which forbids

@@ -452,14 +452,23 @@ httpSpec t = describe (transport_name t) $ around (withModern t) $ do
                             ]
                     ]
 
-        it "uses the configured caching hints" $ \env -> do
-            modifyMVar_ (env_state env) $ \s -> pure s{mcp_cache_ttl_ms = 300000, mcp_cache_scope = CachePublic}
+        it "uses the configured caching hints, per method" $ \env -> do
+            let policy m
+                    | m == "resources/read" = CachePolicy 1000 CachePrivate
+                    | m == "server/discover" = CachePolicy (-5) CachePublic
+                    | otherwise = CachePolicy 300000 CachePublic
+            modifyMVar_ (env_state env) $ \s -> pure s{mcp_cache_policy = policy}
             res <- expectResult =<< postModern env (modernReq 1 "server/discover" [])
-            field "ttlMs" res `shouldBe` Just (num 300000)
+            field "ttlMs" res `shouldBe` Just (num 0)
             field "cacheScope" res `shouldBe` Just "public"
             list <- expectResult =<< postModern env (modernReq 2 "resources/list" [])
             field "ttlMs" list `shouldBe` Just (num 300000)
             field "cacheScope" list `shouldBe` Just "public"
+            rd <- expectResult =<< postModern env (modernReq 3 "resources/read" ["uri" .= ("res://known" :: Text)])
+            field "ttlMs" rd `shouldBe` Just (num 1000)
+            field "cacheScope" rd `shouldBe` Just "private"
+            call <- expectResult =<< postModern env (modernReq 4 "tools/call" ["name" .= ("echo" :: Text), "arguments" .= object ["message" .= ("x" :: Text)]])
+            field "ttlMs" call `shouldBe` Nothing
 
         it "does not need clientInfo" $ \env -> do
             let meta =

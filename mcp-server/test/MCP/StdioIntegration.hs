@@ -29,6 +29,7 @@ import MCP.Protocol
 import MCP.Server (
     MCPServerState (..),
     OriginPolicy (..),
+    defaultCachePolicy,
     ProcessHandlers (..),
     ProcessResult (..),
     clientInputErrorInfo,
@@ -95,8 +96,7 @@ createStdioServerState =
         , mcp_instructions = Nothing
         , mcp_process_handlers = processHandlers
         , mcp_origin_policy = OriginRejectAll
-        , mcp_cache_ttl_ms = 0
-        , mcp_cache_scope = CachePrivate
+        , mcp_cache_policy = const defaultCachePolicy
         , mcp_error_data = Nothing
         }
 
