@@ -729,8 +729,6 @@ httpSpec t = describe (transport_name t) $ around (withModern t) $ do
             st_after <- readMVar (env_state env)
             mcp_server_initialized st_after `shouldBe` False
             mcp_client_capabilities st_after `shouldBe` Nothing
-            mcp_client_capabilities_raw st_after `shouldBe` Nothing
-            mcp_protocol_version st_after `shouldBe` Nothing
             mcp_log_level st_after `shouldBe` mcp_log_level st_before
             mcp_error_data st_after `shouldBe` Nothing
             readIORef (env_init_calls env) `shouldReturn` 0

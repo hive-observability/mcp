@@ -1042,6 +1042,8 @@ data ClientCapabilities = ClientCapabilities
     later), keyed by extension identifier, e.g.
     @\"io.modelcontextprotocol\/tasks\"@.  Each value holds the
     extension's settings; an empty object means support without settings.
+    The schema types each value as a JSON object; this field accepts any
+    JSON value, so that a client sending something else still decodes.
     Omitted from the JSON when 'Nothing'.
     -}
     }
@@ -1073,9 +1075,12 @@ data ServerCapabilities = ServerCapabilities
     @\"io.modelcontextprotocol\/tasks\"@ or
     @\"io.modelcontextprotocol\/skills\"@.  Each value holds the
     extension's settings (e.g. @{\"directoryRead\": true}@); an empty
-    object means support without settings.  Omitted from the JSON when
-    'Nothing', so a server that does not set it advertises exactly what it
-    did before this field existed.
+    object means support without settings.  The schema types each value as
+    a JSON object; the field accepts any JSON value, but applications
+    should supply objects (e.g. @object []@), as clients may reject
+    anything else.  Omitted from the JSON when 'Nothing', so a server that
+    does not set it advertises exactly what it did before this field
+    existed.
     -}
     }
     deriving stock (Show, Eq, Generic)

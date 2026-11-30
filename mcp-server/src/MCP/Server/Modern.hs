@@ -277,14 +277,19 @@ sets the request context ('modernRequestContext') and the current user
 around it, and runs @mcp_handler_finalize@ afterwards.
 
 The request is answered without touching 'mcp_server_initialized',
-'mcp_client_capabilities', 'mcp_protocol_version' or 'mcp_log_level':
+'mcp_client_capabilities' or 'mcp_log_level' (and the stdio transport does
+not let it see or change the session context a legacy @initialize@
+established).  The method set of the modern era is decided here, before
+'processMethod' and its table of built-in methods are consulted:
 
 * a method in 'removedInModernEra': @-32601@;
 * @server\/discover@: 'discoverResult';
 * @subscriptions\/listen@: 'ModernListen' when
   'hasSubscribableCapability', @-32601@ otherwise;
 * anything else: the handlers, as 'processMethod' routes them (the
-  'fallbackHandler' included, never gated on initialization), with the
+  'fallbackHandler' is consulted exactly when the library has no handler of
+  its own for the method, e.g. for extension methods; never gated on
+  initialization), with the
   result post-processed by 'modernResultValue' and errors by
   'modernErrorInfo'.  A 'ProcessClientInput' ends the request with
   'clientInputUnsupported'.

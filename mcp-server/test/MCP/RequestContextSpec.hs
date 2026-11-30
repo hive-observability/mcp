@@ -31,11 +31,12 @@ import Control.Exception (SomeException, throwIO, try)
 import Control.Monad (forM_)
 import Control.Monad.Except (throwError)
 import Control.Monad.IO.Class (liftIO)
-import Control.Monad.State.Lazy (runStateT)
+import Control.Monad.State.Lazy (lift, runStateT)
 import Data.Aeson (object, toJSON, (.=))
 import Data.Aeson qualified as Aeson
 import Data.ByteString.Char8 qualified as BS
 import Data.IORef
+import Data.List (isInfixOf)
 import Data.Map qualified as Map
 import Data.Text (Text)
 import MCP.HTTPConformance (
@@ -140,6 +141,7 @@ requestContextSpec = describe "Per-request context" $ do
     forM_ [authTransport, simpleTransport] httpSpec
     stdioSpec
     directSpec
+    redactionSpec
 
 -- | The user an authenticated test request carries (see 'authTransport').
 expectedUser :: Transport -> Maybe TestUser
@@ -381,7 +383,115 @@ directSpec = describe "withRequestContext" $ do
         fmap snd <$> readIORef seen `shouldReturn` [Just ctx]
         mcp_request_context st `shouldBe` Nothing
 
+    it "restores the outer context when nested inside a handler" $ do
+        seen <- newIORef []
+        let inner = legacyRequestContext{request_protocol_version = Just "inner"}
+            nesting =
+                processHandlers
+                    { callToolHandler = Just $ \(CallToolParams t_name _) -> case t_name of
+                        "nesting-tool" -> do
+                            observe seen
+                            _ <- lift $ withRequestContext inner (call "context-tool")
+                            observe seen
+                            pure $ ProcessSuccess $ toolTextResult ["ok"]
+                        _ -> do
+                            observe seen
+                            pure $ ProcessSuccess $ toolTextResult ["ok"]
+                    }
+        (_, st) <- runStateT (withRequestContext ctx (call "nesting-tool")) (stateWith nesting)
+        fmap snd <$> readIORef seen `shouldReturn` [Just ctx, Just inner, Just ctx]
+        mcp_request_context st `shouldBe` Nothing
+
+    it "restores the outer context after a failing nested call" $ do
+        seen <- newIORef []
+        let inner = legacyRequestContext{request_protocol_version = Just "inner"}
+            outer_st = (contextState seen){mcp_request_context = Just ctx}
+        (res, st) <- runStateT (withRequestContext inner (call "context-error-tool")) outer_st
+        case res of
+            ProcessServerError _ -> pure ()
+            _ -> expectationFailure "expected a server error"
+        fmap snd <$> readIORef seen `shouldReturn` [Just inner]
+        mcp_request_context st `shouldBe` Just ctx
+
     it "is Nothing when processMethod is called without a context" $ do
         seen <- newIORef []
         _ <- runStateT (call "context-tool") (contextState seen)
         fmap snd <$> readIORef seen `shouldReturn` [Nothing]
+
+-- | Credentials in the headers do not show up in @show ctx@.
+redactionSpec :: Spec
+redactionSpec = describe "redaction of credential headers" $ do
+    let hdrs :: [HTTP.Header]
+        hdrs =
+            [ ("Content-Type", "application/json")
+            , ("Authorization", "Bearer secret-bearer")
+            , ("proxy-authorization", "Basic secret-proxy")
+            , ("COOKIE", "session=secret-cookie")
+            , ("X-Api-Key", "secret-api-key")
+            , ("X-Session-Token", "secret-session")
+            , ("x-client-secret", "secret-client")
+            , ("X-Auth", "secret-x-auth")
+            , ("Authentication", "secret-authentication")
+            , ("apikey", "secret-apikey")
+            , ("X-Forwarded-Authorization", "Bearer secret-forwarded")
+            , ("X-Session-Id", "secret-session-id")
+            , ("Accept", "application/json, text/event-stream")
+            , ("MCP-Protocol-Version", "2025-06-18")
+            ]
+        ctx = legacyRequestContext{request_http_headers = Just hdrs}
+
+    it "redactCredentialHeaders replaces credential values, case-insensitively" $
+        redactCredentialHeaders hdrs
+            `shouldBe` [ ("Content-Type", "application/json")
+                       , ("Authorization", "<redacted>")
+                       , ("proxy-authorization", "<redacted>")
+                       , ("COOKIE", "<redacted>")
+                       , ("X-Api-Key", "<redacted>")
+                       , ("X-Session-Token", "<redacted>")
+                       , ("x-client-secret", "<redacted>")
+                       , ("X-Auth", "<redacted>")
+                       , ("Authentication", "<redacted>")
+                       , ("apikey", "<redacted>")
+                       , ("X-Forwarded-Authorization", "<redacted>")
+                       , ("X-Session-Id", "<redacted>")
+                       , ("Accept", "application/json, text/event-stream")
+                       , ("MCP-Protocol-Version", "2025-06-18")
+                       ]
+
+    it "show does not contain any credential" $ do
+        let shown = show ctx
+        let secrets =
+                [ "secret-bearer"
+                , "secret-proxy"
+                , "secret-cookie"
+                , "secret-api-key"
+                , "secret-session"
+                , "secret-client"
+                , "secret-x-auth"
+                , "secret-authentication"
+                , "secret-apikey"
+                , "secret-forwarded"
+                , "secret-session-id"
+                ]
+        filter (`isInfixOf` shown) secrets `shouldBe` []
+        "<redacted>" `isInfixOf` shown `shouldBe` True
+        -- Harmless headers stay readable.
+        "2025-06-18" `isInfixOf` shown `shouldBe` True
+        "application/json, text/event-stream" `isInfixOf` shown `shouldBe` True
+
+    it "keeps the real values readable through the field" $
+        request_http_headers ctx `shouldBe` Just hdrs
+
+    it "redacts the bearer token a handler sees on the authenticated transport" $ do
+        seen <- newIORef []
+        st <- httpState (contextHandlers seen)
+        (app, auth) <- transport_app authTransport st
+        _ <- postJSON app auth (callTool 1 "context-tool")
+        obs <- readIORef seen
+        case obs of
+            [(_, Just c)] -> do
+                let token = maybe "" BS.unpack (lookup "Authorization" auth)
+                token `shouldStartWith` "Bearer "
+                (request_http_headers c >>= lookup "Authorization") `shouldBe` lookup "Authorization" auth
+                token `isInfixOf` show c `shouldBe` False
+            other -> expectationFailure ("expected one observation, got " <> show other)

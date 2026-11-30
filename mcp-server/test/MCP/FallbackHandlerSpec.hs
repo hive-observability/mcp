@@ -318,6 +318,55 @@ stdioSpec = describe "stdio transport" $ do
 -- | 'processMethod' called directly.
 directSpec :: Spec
 directSpec = describe "processMethod" $ do
+    describe "with a fallback that accepts every method" $ do
+        let accept_all calls = \mthd _ -> do
+                liftIO $ modifyIORef calls (++ [mthd])
+                pure $ Just $ ProcessSuccess $ object ["from" .= ("fallback" :: Text)]
+            initParams =
+                object
+                    [ "protocolVersion" .= ("2025-06-18" :: Text)
+                    , "capabilities" .= object []
+                    , "clientInfo" .= object ["name" .= ("c" :: Text), "version" .= ("1" :: Text)]
+                    ]
+            -- The test server sets every handler but subscribe and unsubscribe.
+            handled =
+                [ ("initialize", initParams)
+                , ("ping", Aeson.Null)
+                , ("logging/setLevel", object ["level" .= ("debug" :: Text)])
+                , ("resources/list", Aeson.Null)
+                , ("resources/read", object ["uri" .= ("resource://example/document" :: Text)])
+                , ("resources/templates/list", Aeson.Null)
+                , ("tools/list", Aeson.Null)
+                , ("tools/call", object ["name" .= ("constant-msg-tool" :: Text)])
+                , ("prompts/list", Aeson.Null)
+                , ("prompts/get", object ["name" .= ("code-review" :: Text), "arguments" .= object ["code" .= ("x" :: Text)]])
+                ,
+                    ( "completion/complete"
+                    , object
+                        [ "ref" .= object ["type" .= ("ref/prompt" :: Text), "name" .= ("code-review" :: Text)]
+                        , "argument" .= object ["name" .= ("code" :: Text), "value" .= ("d" :: Text)]
+                        ]
+                    )
+                ]
+        forM_ handled $ \(mthd, mthd_params) ->
+            it ("does not shadow " <> show mthd) $ do
+                calls <- newIORef []
+                let handlers = processHandlers{fallbackHandler = Just (accept_all calls)}
+                res <- evalStateT (processMethod True mthd mthd_params) (stdioState handlers)
+                readIORef calls `shouldReturn` []
+                case res of
+                    ProcessSuccess v -> v `shouldNotBe` object ["from" .= ("fallback" :: Text)]
+                    ProcessRPCError c m -> expectationFailure ("unexpected error " <> show c <> " " <> show m)
+                    ProcessServerError e -> expectationFailure ("unexpected server error " <> show e)
+                    ProcessClientInput{} -> expectationFailure "unexpected client input"
+
+        forM_ ["resources/subscribe", "resources/unsubscribe", "skills/list"] $ \mthd ->
+            it ("is consulted for " <> show mthd <> ", which has no handler") $ do
+                calls <- newIORef []
+                let handlers = processHandlers{fallbackHandler = Just (accept_all calls)}
+                _ <- evalStateT (processMethod True mthd (object [])) (stdioState handlers)
+                readIORef calls `shouldReturn` [mthd]
+
     it "answers -32601 for an unknown method without a fallback, as before" $ do
         res <- evalStateT (processMethod True "skills/list" Aeson.Null) (stdioState processHandlers)
         case res of

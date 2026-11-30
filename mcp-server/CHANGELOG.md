@@ -92,28 +92,37 @@ catch-all handler, `extensions`), and the new revision. Requires
   the client capabilities (typed, and the raw JSON), the requested log level
   and the HTTP request headers; each is `Nothing` when unknown. Every
   transport sets it before a handler runs, including the continuation of a
-  `ProcessClientInput`, and clears it afterwards, also when the handler
-  fails or throws. For a legacy request the HTTP transports fill in the
+  `ProcessClientInput`, and restores the previous context afterwards (none,
+  between requests), also when the handler fails or throws. For a legacy request the HTTP transports fill in the
   headers and the `MCP-Protocol-Version` header's value (client
   capabilities are unknown there: there are no sessions), the stdio
   transport the version and capabilities of `initialize`; a modern request's
   context comes from its `_meta` (see above). Also new:
+  `redactCredentialHeaders` (the `Show` instance of `RequestContext` uses it,
+  as the headers include credentials such as `Authorization`; the field
+  itself is unfiltered, and the redaction is best-effort by header name),
   `legacyRequestContext`, `withRequestContext` (for applications that call
-  `processMethod` directly), `MCP.Server.HTTP.Internal.httpRequestContext`,
-  and the `MCPServerState` fields `mcp_request_context`,
-  `mcp_client_capabilities_raw` (the raw capabilities of `initialize`) and
-  `mcp_protocol_version` (the version `initialize` was answered with).
+  `processMethod` directly; it restores the previous context on exit, so it
+  nests), `MCP.Server.HTTP.Internal.httpRequestContext` and the
+  `MCPServerState` field `mcp_request_context`. The stdio transport
+  keeps what `initialize` established in its own loop, not in
+  `MCPServerState`.
+- `mcp` depends on `case-insensitive` directly (it already did through
+  `http-types`), for the case-insensitive header names in
+  `redactCredentialHeaders`.
 - Catch-all method handler: the new field `fallbackHandler :: Maybe (Text ->
   Value -> MCPServerT (Maybe (ProcessResult Value)))` of `ProcessHandlers`.
   It receives the method name and raw params of every request the library
   has no handler for (methods it does not know, such as those of MCP
   extensions like `skills/list` or `tasks/get`, and built-in methods whose
   own handler is `Nothing`) and answers it with `Just` a result, or declines
-  with `Nothing`, in which case the request is answered as before (`-32601`
-  method not found). It never shadows a built-in method whose handler is set,
-  nor `initialize`, `ping` and `logging/setLevel`; on stdio the
-  initialization gate applies to it. It runs in `MCPServerT` with
-  `getCurrentUser` and `getRequestContext` available, on both HTTP
+  with `Nothing`, in which case the request is answered as before: `-32601`
+  (method not found), or, for a built-in method whose handler is unset and
+  whose params are malformed, `-32602` (invalid params). It never shadows a
+  built-in method whose handler is set, nor `initialize`, `ping` and
+  `logging/setLevel`; on stdio the initialization gate applies to it. It
+  runs in `MCPServerT` with `getCurrentUser` and `getRequestContext`
+  available, on both HTTP
   transports and stdio, and its results are post-processed like the
   built-in ones. `defaultProcessHandlers` leaves it `Nothing`, so nothing
   changes until an application sets it.
@@ -236,10 +245,19 @@ catch-all handler, `extensions`), and the new revision. Requires
   `jsonrpc` is not `"2.0"` with `400` / `-32600` (requests already were).
 
 ### Migration
-- `MCPServerState` has three more fields, `mcp_cache_ttl_ms`,
-  `mcp_cache_scope` and `mcp_error_data`. `initMCPServerState` keeps its
-  arguments (`0`, `CachePrivate`, `Nothing`); code that builds the record
-  with record syntax adds them.
+- `MCPServerState` fields, all changes since 0.3.2.0: five new fields,
+  `mcp_origin_validator` (`Nothing`), `mcp_request_context` (`Nothing`),
+  `mcp_cache_ttl_ms` (`0`), `mcp_cache_scope` (`CachePrivate`) and
+  `mcp_error_data` (`Nothing`); `mcp_pending_responses` has a new type (see
+  below). `initMCPServerState` keeps its arguments and sets the new fields to
+  the values shown, and record updates keep compiling. Code that builds the
+  record with record syntax adds the five fields; positional construction
+  passes five more arguments. To turn `Origin` validation on:
+
+  ```haskell
+  state = (initMCPServerState ...)
+    { mcp_origin_validator = Just (`elem` ["https://app.example.com"]) }
+  ```
 - Nothing is needed to serve modern clients: existing handlers are reached
   by both eras. Things to check:
   - handlers that answer a missing resource or prompt with a code of their
@@ -272,17 +290,6 @@ catch-all handler, `extensions`), and the new revision. Requires
   `handleMCPRequestCore`, or took the old route structure apart
   (`postHandler :<|> getHandler`), must use `mcpAPI`, `simpleHttpApp` or
   `MCP.Server.HTTP.Internal.mcpHTTPApplication` instead.
-- `MCPServerState` has a new field, `mcp_origin_validator`.
-  `initMCPServerState` keeps its arguments and sets it to `Nothing`; record
-  updates keep compiling. Code that builds `MCPServerState` with record
-  syntax must add `mcp_origin_validator = Nothing` (or a validator), and code
-  that applies the constructor positionally must pass one more argument. To
-  turn validation on:
-
-  ```haskell
-  state = (initMCPServerState ...)
-    { mcp_origin_validator = Just (`elem` ["https://app.example.com"]) }
-  ```
 - Clients that treated the `200` + `"ok"` reply to a notification as success
   must accept `202` (every Streamable HTTP client does).
 - With the `initialize` gate gone on HTTP, a request can reach a handler
@@ -300,11 +307,6 @@ catch-all handler, `extensions`), and the new revision. Requires
   `defaultProcessHandlers` (or `withToolHandlers`) and sets fields with record
   updates keeps compiling; code that applies the `ProcessHandlers`
   constructor positionally passes one more argument (`Nothing`).
-- `MCPServerState` has three new fields, `mcp_request_context`,
-  `mcp_client_capabilities_raw` and `mcp_protocol_version`.
-  `initMCPServerState` keeps its arguments and sets them to `Nothing`;
-  record updates keep compiling. Code that builds `MCPServerState` with
-  record syntax adds the three fields with `Nothing`.
 
 ## 0.3.2.0
 
