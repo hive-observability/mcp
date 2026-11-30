@@ -117,6 +117,7 @@ test-suite test-mcp
     MCP.FallbackHandlerSpec
     MCP.HTTPConformance
     MCP.Integration
+    MCP.ModernEraSpec
     MCP.RequestContextSpec
     MCP.SimpleHTTPIntegration
     MCP.StdioIntegration
