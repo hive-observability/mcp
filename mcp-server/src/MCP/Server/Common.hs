@@ -74,6 +74,7 @@ import Data.IntMap (IntMap)
 import Data.IntMap qualified as IM
 import Data.Map (Map)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (isJust)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -137,6 +138,9 @@ type MCPServerT a = ExceptT Text (StateT MCPServerState IO) a
 Each handler is optional, allowing servers to implement only
 the capabilities they need. Handlers run in the MCPServerT monad
 with access to server state and IO.
+
+Start from 'defaultProcessHandlers' and set the handlers you need with a
+record update, so that code keeps compiling when fields are added.
 -}
 data ProcessHandlers
     = ProcessHandlers
@@ -161,6 +165,38 @@ data ProcessHandlers
     -- ^ Subscribe to resource updates
     , unsubscribeHandler :: Maybe (UnsubscribeParams -> MCPServerT (ProcessResult Result))
     -- ^ Unsubscribe from resource updates
+    , fallbackHandler ::
+        Maybe (Text -> Aeson.Value -> MCPServerT (Maybe (ProcessResult Aeson.Value)))
+    {- ^ Catch-all for requests the library has no handler for.  It receives
+    the method name and the request's raw @params@ ('Aeson.Null' when the
+    request has none), and returns @'Just' result@ to answer the request, or
+    'Nothing' to decline.
+
+    It is consulted for
+
+    * methods the library does not know, e.g. the methods of MCP extensions
+      such as @skills\/list@, @resources\/directory\/read@ or @tasks\/get@;
+    * built-in methods whose own handler in this record is 'Nothing', e.g.
+      @resources\/read@ without a 'readResourceHandler'.  It then gets the
+      raw params, before the library parses them.
+
+    It is never consulted for a built-in method whose handler is set, nor
+    for @initialize@, @ping@ and @logging\/setLevel@, which the library
+    always answers itself.  On the stdio transport the initialization gate
+    applies first: before @initialize@ it is not consulted (see
+    'processMethod').
+
+    When it declines, the request is answered as if there were no fallback:
+    @-32601@ (method not found), or, for a built-in method with invalid
+    params, @-32602@.  A 'Left' from 'MCPServerT' (e.g. 'throwError') is
+    answered with @-32603@ like any handler's.  Its result goes through the
+    same post-processing as the built-in results (on the wire the @_meta@
+    objects of a result are flattened by 'recurReplaceMeta'), and it may
+    return 'ProcessClientInput'.  'getCurrentUser' and 'getRequestContext'
+    work as in any handler.
+
+    'defaultProcessHandlers' leaves it 'Nothing'.
+    -}
     }
 
 -- | A ToolHandler, including the name, description, and input schema.
@@ -285,6 +321,7 @@ as needed for your MCP server implementation.
 defaultProcessHandlers :: ProcessHandlers
 defaultProcessHandlers =
     ProcessHandlers
+        Nothing
         Nothing
         Nothing
         Nothing
@@ -612,7 +649,8 @@ allowedWithoutParams =
 
 This is the transport-agnostic core of the MCP server, used by both
 the HTTP and stdio transports.  It parses method parameters before
-delegating to the t'ProcessHandlers'.
+delegating to the t'ProcessHandlers'.  A method that has no handler there
+goes to the 'fallbackHandler', if one is set, with its raw params.
 
 The 'Bool' says whether the client sending this request has initialized
 the connection.  When it is 'False', only @\"ping\"@ and @\"initialize\"@
@@ -634,27 +672,61 @@ choose the gate the same way.
 -}
 processMethod :: Bool -> Text -> Aeson.Value -> StateT MCPServerState IO (ProcessResult Aeson.Value)
 processMethod False mthd _ | not $ mthd `Set.member` allowedWithoutInitialization = server_not_initialized
-processMethod _ mthd Aeson.Null | mthd `Set.member` allowedWithoutParams = processMethod True mthd (object [])
-processMethod _ "resources/list" mb_arg = runProcessHandler listResourcesHandler mb_arg
-processMethod _ "resources/read" mb_arg = runProcessHandler readResourceHandler mb_arg
-processMethod _ "resources/subscribe" mb_arg = runProcessHandler subscribeHandler mb_arg
-processMethod _ "resources/unsubscribe" mb_arg = runProcessHandler unsubscribeHandler mb_arg
-processMethod _ "tools/list" mb_arg = runProcessHandler listToolsHandler mb_arg
-processMethod _ "tools/call" mb_arg = runProcessHandler callToolHandler mb_arg
-processMethod _ "prompts/list" mb_arg = runProcessHandler listPromptsHandler mb_arg
-processMethod _ "prompts/get" mb_arg = runProcessHandler getPromptHandler mb_arg
-processMethod _ "resources/templates/list" mb_arg = runProcessHandler listResourceTemplatesHandler mb_arg
-processMethod _ "completion/complete" mb_arg = runProcessHandler completeHandler mb_arg
-processMethod _ "ping" _ = return $ ProcessSuccess (toJSON $ object [])
-processMethod _ "logging/setLevel" p
+processMethod _ mthd params = do
+    handlers <- gets mcp_process_handlers
+    case fallbackHandler handlers of
+        Just fallback | not (hasOwnHandler handlers mthd) -> do
+            res <- runExceptT (fallback mthd params)
+            case res of
+                Left err -> return $ ProcessServerError err
+                Right (Just result) -> return result
+                Right Nothing -> processKnownMethod mthd params
+        _ -> processKnownMethod mthd params
+
+{- | Whether the library answers a method with a handler of its own: the
+lifecycle methods it always answers, and the built-in methods whose handler
+in t'ProcessHandlers' is set.  Must list the methods of 'processKnownMethod'.
+-}
+hasOwnHandler :: ProcessHandlers -> Text -> Bool
+hasOwnHandler handlers = \case
+    "initialize" -> True
+    "ping" -> True
+    "logging/setLevel" -> True
+    "resources/list" -> isJust (listResourcesHandler handlers)
+    "resources/read" -> isJust (readResourceHandler handlers)
+    "resources/subscribe" -> isJust (subscribeHandler handlers)
+    "resources/unsubscribe" -> isJust (unsubscribeHandler handlers)
+    "tools/list" -> isJust (listToolsHandler handlers)
+    "tools/call" -> isJust (callToolHandler handlers)
+    "prompts/list" -> isJust (listPromptsHandler handlers)
+    "prompts/get" -> isJust (getPromptHandler handlers)
+    "resources/templates/list" -> isJust (listResourceTemplatesHandler handlers)
+    "completion/complete" -> isJust (completeHandler handlers)
+    _ -> False
+
+-- | The library's own routing, after the initialization gate.
+processKnownMethod :: Text -> Aeson.Value -> StateT MCPServerState IO (ProcessResult Aeson.Value)
+processKnownMethod mthd Aeson.Null | mthd `Set.member` allowedWithoutParams = processKnownMethod mthd (object [])
+processKnownMethod "resources/list" mb_arg = runProcessHandler listResourcesHandler mb_arg
+processKnownMethod "resources/read" mb_arg = runProcessHandler readResourceHandler mb_arg
+processKnownMethod "resources/subscribe" mb_arg = runProcessHandler subscribeHandler mb_arg
+processKnownMethod "resources/unsubscribe" mb_arg = runProcessHandler unsubscribeHandler mb_arg
+processKnownMethod "tools/list" mb_arg = runProcessHandler listToolsHandler mb_arg
+processKnownMethod "tools/call" mb_arg = runProcessHandler callToolHandler mb_arg
+processKnownMethod "prompts/list" mb_arg = runProcessHandler listPromptsHandler mb_arg
+processKnownMethod "prompts/get" mb_arg = runProcessHandler getPromptHandler mb_arg
+processKnownMethod "resources/templates/list" mb_arg = runProcessHandler listResourceTemplatesHandler mb_arg
+processKnownMethod "completion/complete" mb_arg = runProcessHandler completeHandler mb_arg
+processKnownMethod "ping" _ = return $ ProcessSuccess (toJSON $ object [])
+processKnownMethod "logging/setLevel" p
     | Aeson.Error e <- fromJSON @SetLevelParams p = invalid_params e
-processMethod _ "logging/setLevel" p
+processKnownMethod "logging/setLevel" p
     | Aeson.Success (SetLevelParams{level = level}) <- fromJSON @SetLevelParams p = do
         modify $ \s -> s{mcp_log_level = Just level}
         return $ ProcessSuccess Aeson.Null
-processMethod _ "initialize" p
+processKnownMethod "initialize" p
     | Aeson.Error e <- fromJSON @InitializeParams p = invalid_params e
-processMethod _ "initialize" p
+processKnownMethod "initialize" p
     | Aeson.Success (InitializeParams{capabilities = capabilities}) <- fromJSON @InitializeParams p = do
         MCPServerState{..} <- get
         modify $ \s ->
@@ -673,7 +745,7 @@ processMethod _ "initialize" p
                     , _meta = Nothing
                     }
         return $ ProcessSuccess $ toJSON result
-processMethod _ _ _ = method_not_found
+processKnownMethod _ _ = method_not_found
 
 -- | The @capabilities@ member of @initialize@ params, as sent.
 rawCapabilities :: Aeson.Value -> Maybe Aeson.Value

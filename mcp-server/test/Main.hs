@@ -11,6 +11,7 @@ Main test suite for the MCP library
 module Main where
 
 import MCP.CommonSpec qualified as CommonSpec
+import MCP.FallbackHandlerSpec qualified as FallbackHandlerSpec
 import MCP.HTTPConformance qualified as HTTPConformance
 import MCP.Integration qualified as Integration
 import MCP.RequestContextSpec qualified as RequestContextSpec
@@ -28,3 +29,4 @@ main = hspec $ do
         SimpleHTTPIntegration.simpleHTTPIntegrationSpec
         StdioIntegration.stdioIntegrationSpec
         RequestContextSpec.requestContextSpec
+        FallbackHandlerSpec.fallbackHandlerSpec

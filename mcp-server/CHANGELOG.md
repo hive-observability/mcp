@@ -29,6 +29,20 @@
   and the `MCPServerState` fields `mcp_request_context`,
   `mcp_client_capabilities_raw` (the raw capabilities of `initialize`) and
   `mcp_protocol_version` (the version `initialize` was answered with).
+- Catch-all method handler: the new field `fallbackHandler :: Maybe (Text ->
+  Value -> MCPServerT (Maybe (ProcessResult Value)))` of `ProcessHandlers`.
+  It receives the method name and raw params of every request the library
+  has no handler for (methods it does not know, such as those of MCP
+  extensions like `skills/list` or `tasks/get`, and built-in methods whose
+  own handler is `Nothing`) and answers it with `Just` a result, or declines
+  with `Nothing`, in which case the request is answered as before (`-32601`
+  method not found). It never shadows a built-in method whose handler is set,
+  nor `initialize`, `ping` and `logging/setLevel`; on stdio the
+  initialization gate applies to it. It runs in `MCPServerT` with
+  `getCurrentUser` and `getRequestContext` available, on both HTTP
+  transports and stdio, and its results are post-processed like the
+  built-in ones. `defaultProcessHandlers` leaves it `Nothing`, so nothing
+  changes until an application sets it.
 - `ServerCapabilities` and `ClientCapabilities` (from `mcp-types`) have an
   `extensions` map for MCP extensions (revision `2026-07-28`), omitted from
   the JSON when `Nothing`; see the `mcp-types` changelog.
@@ -144,6 +158,10 @@
 - `ServerCapabilities` has a new field, `extensions`. Code that builds it
   with record syntax adds `extensions = Nothing` (the JSON sent to clients is
   then unchanged); positional construction takes one more argument.
+- `ProcessHandlers` has a new field, `fallbackHandler`. Code that starts from
+  `defaultProcessHandlers` (or `withToolHandlers`) and sets fields with record
+  updates keeps compiling; code that applies the `ProcessHandlers`
+  constructor positionally passes one more argument (`Nothing`).
 - `MCPServerState` has three new fields, `mcp_request_context`,
   `mcp_client_capabilities_raw` and `mcp_protocol_version`.
   `initMCPServerState` keeps its arguments and sets them to `Nothing`;
