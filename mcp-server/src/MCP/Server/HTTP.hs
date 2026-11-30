@@ -71,8 +71,9 @@ context holding the settings the chosen schemes need (for JWT:
 @CookieSettings@ and @JWTSettings@).
 
 The endpoint is 'Raw': every request to @\/mcp@, whatever its method, is
-handled by 'mcpAPI'.  A request that fails authentication is answered with
-@401@ before anything else is looked at (method, content type, body).
+handled by 'mcpAPI'.  A path below @\/mcp@ is answered with @404@ first;
+then a request that fails authentication is answered with @401@ before
+anything else is looked at (Origin, method, content type, body).
 -}
 type MCPAPI =
     "mcp"

@@ -28,10 +28,14 @@ The core implements the Streamable HTTP transport of MCP revision
   an SSE stream carrying the response (preceded by any server-to-client
   request a handler makes through 'ProcessClientInput').  Requests are not
   gated on @initialize@ (there are no sessions to tie it to).
-* @POST@ with a JSON-RPC notification or response: @202 Accepted@, no body.
+* @POST@ with a JSON-RPC notification, or with a response or error that
+  answers a pending server-to-client request: @202 Accepted@, no body.  A
+  response or error that no request waits for: @400@ with JSON-RPC error
+  @-32600@ and no id.
 * A body that is not JSON: @400@ with JSON-RPC error @-32700@; JSON that is
-  not a single JSON-RPC message, or a request with a wrong @jsonrpc@ version
-  or an invalid @id@: @400@ with JSON-RPC error @-32600@.
+  not a single JSON-RPC message, any message with a @jsonrpc@ version other
+  than @2.0@, or a request with an invalid @id@: @400@ with JSON-RPC error
+  @-32600@.
 * A @Content-Type@ other than @application\/json@: @415@.  An @Accept@
   header that excludes @text\/event-stream@ on a request: @406@.
 * Any method but @POST@: @405@ with @Allow: POST@ (no standalone SSE stream
@@ -254,9 +258,11 @@ body for one request to the MCP endpoint.
 
 Checks, in this order: @Origin@ ('mcp_origin_validator', @403@), method
 (@405@), @Content-Type@ (@415@), body (@400@), and for requests @Accept@
-(@406@).  A notification or response is answered with @202@; a response that
-matches a pending server-to-client request (see 'ProcessClientInput') wakes
-the stream waiting for it.  A request is processed with 'processMethod' and
+(@406@).  The body is read only after the first three checks have passed.
+A notification is answered with @202@.  A response or error that matches a
+pending server-to-client request (see 'ProcessClientInput') is answered with
+@202@ and wakes the stream waiting for it; with an error, that stream ends
+with 'clientInputErrorInfo' for the original request.  A request is processed with 'processMethod' and
 answered with an SSE stream.  Authentication is not part of the core; the
 authenticated transport checks it before calling here.
 
@@ -526,7 +532,7 @@ errorMessage req_id code msg =
 emptyResponse :: Status -> ResponseHeaders -> MCPHTTPResponse
 emptyResponse status hdrs = MCPHTTPResponse status hdrs MCPHTTPBodyEmpty
 
--- | @202 Accepted@, no body: a notification or response was accepted.
+-- | @202 Accepted@, no body: a notification, response or error was accepted.
 accepted :: MCPHTTPResponse
 accepted = emptyResponse status202 []
 

@@ -129,17 +129,24 @@ Both HTTP transports implement the Streamable HTTP transport of MCP
 | Request                                                    | Response                                                 |
 |------------------------------------------------------------|----------------------------------------------------------|
 | `POST` with a JSON-RPC request                             | `200`, `text/event-stream`, the answer as an SSE event   |
-| `POST` with a notification, a response or a client error   | `202 Accepted`, no body                                  |
+| `POST` with a notification                                 | `202 Accepted`, no body                                  |
+| `POST` with a response or error to a pending server request | `202 Accepted`, no body; wakes the waiting request       |
+| `POST` with a response or error nobody waits for           | `400`, JSON-RPC error `-32600` without id                |
 | `POST` with a body that is not JSON                        | `400`, JSON-RPC error `-32700`                           |
-| `POST` with JSON that is not one JSON-RPC message          | `400`, JSON-RPC error `-32600`                           |
+| `POST` with JSON that is not one JSON-RPC message, or with a `jsonrpc` other than `"2.0"` | `400`, JSON-RPC error `-32600` |
 | `POST` with a `Content-Type` other than `application/json` | `415`                                                    |
 | `POST` with an `Accept` that excludes `text/event-stream`  | `406`                                                    |
 | `GET`, `DELETE`, any other method                          | `405`, `Allow: POST` (no standalone SSE stream)          |
 | an `Origin` that `mcp_origin_validator` rejects            | `403`                                                    |
-| (authenticated transport) failed authentication            | `401`, checked before everything else                    |
+| a path below `/mcp`                                        | `404`, checked first                                     |
+| (authenticated transport) failed authentication            | `401`, checked right after the path, before all other rows |
 
 A handler error (`ProcessServerError`, or `throwError` in `MCPServerT`) is
-sent as JSON-RPC error `-32603` on the response stream.
+sent as JSON-RPC error `-32603` on the response stream. So is a client's
+JSON-RPC error in answer to a server-to-client request (`ProcessClientInput`,
+e.g. a declined sampling request): the original request ends with `-32603`,
+the client's message, and the client's error object as `data`. The `403`,
+`405` and `415` outcomes are decided before the request body is read.
 
 The HTTP transports have no sessions, so they do not gate requests on
 `initialize`: every request is processed whether or not a client has sent
@@ -160,6 +167,16 @@ state = (initMCPServerState ...)
 
 A request whose `Origin` is present and not accepted is answered with `403`;
 requests without `Origin` (non-browser clients) pass.
+
+An unauthenticated local server is exactly the DNS-rebinding case this
+requirement is about, so a `simpleHttpApp` deployment on `localhost` should
+set a validator restricted to localhost origins, for example:
+
+```haskell
+localOnly :: Text -> Bool
+localOnly o = any (`T.isPrefixOf` o) ["http://localhost:", "http://127.0.0.1:"]
+  || o `elem` ["http://localhost", "http://127.0.0.1"]
+```
 
 A fully documented example server lives in
 [`mcp-server/example/`](https://github.com/DPella/mcp/tree/main/mcp-server/example).

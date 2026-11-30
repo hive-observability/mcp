@@ -96,7 +96,10 @@ data ProcessResult a where
     Supported on both transports:
 
     * __HTTP__: the request is yielded as an SSE event; the server blocks
-    (via 'MVar') until the client POSTs a matching response.
+    (via 'MVar') until the client POSTs a matching response.  If the client
+    answers with a JSON-RPC error instead, the continuation is not run and
+    the request ends with 'clientInputErrorInfo'.  If the stream is
+    abandoned (client disconnect, timeout), the pending entry is removed.
     * __Stdio__: the request is written to stdout and the response is read
     synchronously from stdin (blocks until the client responds).
     -}
