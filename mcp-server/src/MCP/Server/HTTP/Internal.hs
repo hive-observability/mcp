@@ -721,7 +721,7 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
                                         (result, cont_data) <-
                                             runHandler legacy_context $
                                                 runExceptT (ci_cont ci_resp) >>= \r ->
-                                                    (,) r <$> either (const (pure Nothing)) takeErrorData r
+                                                    (,) r <$> takeErrorData (either ProcessServerError (\cont_res -> cont_res) r)
                                         case result of
                                             Left err -> resultStream req_id (ProcessServerError err) Nothing
                                             Right response -> resultStream req_id response cont_data
@@ -741,7 +741,8 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
     runHandler ctx action =
         modifyMVar state_var $ \cur_st -> do
             let cur_st_with_user = cur_st{mcp_current_user = mb_user}
-            (result, final_st) <- runStateT (withRequestContext ctx action) cur_st_with_user
+            (result, final_st) <-
+                runStateT (withClearedErrorData (withRequestContext ctx action)) cur_st_with_user
             pure (final_st{mcp_current_user = Nothing}, result)
 
     -- Finalize handler state after a request

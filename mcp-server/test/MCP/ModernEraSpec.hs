@@ -17,7 +17,11 @@ to @2025-06-18@: both HTTP transports and stdio.
 -}
 module MCP.ModernEraSpec (modernEraSpec) where
 
+import Control.Concurrent (forkIO)
 import Control.Concurrent.MVar
+import Control.Exception (SomeException, throwIO, try)
+import Control.Monad.Except (throwError)
+import Control.Monad.IO.Class (liftIO)
 import Control.Monad (forM_)
 import Data.Aeson (Value, encode, object, toJSON, (.=))
 import Data.Aeson qualified as Aeson
@@ -37,6 +41,7 @@ import Data.Text.Encoding (decodeUtf8)
 import MCP.HTTPConformance (
     Transport (..),
     authTransport,
+    awaitPending,
     send,
     simpleTransport,
     sseMessages,
@@ -70,6 +75,7 @@ modernEraSpec = describe "Protocol revision 2026-07-28 (modern era)" $ do
     legacyVersionHeaderSpec
     listenSpec
     stdioSpec
+    errorDataLeakSpec
 
 -- ---------------------------------------------------------------------------
 -- Server under test
@@ -1237,6 +1243,138 @@ stdioSpec = describe "stdio transport" $ do
   where
     recv :: Handle -> IO Value
     recv h = do
+        line <- BSC.hGetLine h
+        case Aeson.eitherDecodeStrict' line of
+            Right v -> pure v
+            Left err -> fail ("bad message from the server: " <> err)
+
+-- ---------------------------------------------------------------------------
+-- Error data never outlives its request
+-- ---------------------------------------------------------------------------
+
+-- | Tools that store error data and then end in every possible way.
+leakTools :: [ToolHandler]
+leakTools =
+    [ tool "leaky-plain" $ pure (ProcessRPCError iNVALID_PARAMS "Leaky")
+    , tool "leaky-ask-throw" $
+        pure $
+            ProcessClientInput "roots/list" (object []) $ \_ -> do
+                _ <- store
+                throwError "continuation failed"
+    , tool "leaky-ask" $ do
+        _ <- store
+        pure $ ProcessClientInput "roots/list" (object []) $ \_ -> pure (ProcessSuccess (toolTextResult ["answered"]))
+    , tool "leaky-throw" $ store >> throwError "boom"
+    , tool "leaky-success" $ store >> pure (ProcessSuccess (toolTextResult ["fine"]))
+    , tool "leaky-exception" $ store >> liftIO (throwIO (userError "handler crashed"))
+    ]
+  where
+    tool n h = toolHandler n Nothing (InputSchema "object" Nothing Nothing) (const h)
+    store :: MCPServerT (ProcessResult CallToolResult)
+    store = rpcErrorWithData iNVALID_PARAMS "Leaky" (object ["leaked" .= True])
+
+newLeakState :: IO MCPServerState
+newLeakState =
+    pure $
+        initMCPServerState
+            initializeTestState
+            Nothing
+            Nothing
+            (ServerCapabilities Nothing Nothing Nothing (Just (ToolsCapability Nothing)) Nothing Nothing Nothing)
+            (Implementation "leak-server" "1" Nothing)
+            Nothing
+            (withToolHandlers leakTools defaultProcessHandlers)
+
+errorDataLeakSpec :: Spec
+errorDataLeakSpec = describe "error data never reaches another request" $ do
+    forM_ [authTransport, simpleTransport] $ \t -> describe (transport_name t) $ do
+        let withLeak k = do
+                st <- newMVar =<< newLeakState
+                (app, auth) <- transport_app t st
+                calls <- newIORef 0
+                k (Env app auth st calls)
+            hdrs = [("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream")]
+            legacyCall env i n = postWith env hdrs (toJSON (createCallToolRequest i n []))
+            -- The later request ends with the same code and message as the
+            -- stored data; it must carry no data.
+            plainHasNoData env = do
+                resp <- legacyCall env 99 "leaky-plain"
+                case sseMessages resp of
+                    [m] -> do
+                        (field "error" m >>= field "message") `shouldBe` Just "Leaky"
+                        (field "error" m >>= field "data") `shouldBe` Nothing
+                    other -> expectationFailure ("expected one SSE message, got " <> show other)
+                mcp_error_data <$> readMVar (env_state env) `shouldReturn` Nothing
+            -- Start a request that asks the client, answer it, collect the stream.
+            roundTrip env n answer = do
+                done <- newEmptyMVar
+                _ <- forkIO $ legacyCall env 1 n >>= putMVar done
+                pid <- awaitPending (env_state env)
+                ack <- postWith env hdrs (answer pid)
+                statusOf ack `shouldBe` 202
+                takeMVar done
+        it "after a continuation that stores data and then fails (the reported case)" $ withLeak $ \env -> do
+            resp <- roundTrip env "leaky-ask-throw" $ \pid ->
+                object ["jsonrpc" .= ("2.0" :: Text), "id" .= pid, "result" .= object ["roots" .= ([] :: [Value])]]
+            (map (\m -> field "error" m >>= field "code") (sseMessages resp) `shouldContain` [Just (num iNTERNAL_ERROR)])
+            plainHasNoData env
+        it "after a client error answers the server's request" $ withLeak $ \env -> do
+            _ <- roundTrip env "leaky-ask" $ \pid ->
+                object ["jsonrpc" .= ("2.0" :: Text), "id" .= pid, "error" .= object ["code" .= (-1 :: Int), "message" .= ("no" :: Text)]]
+            plainHasNoData env
+        it "after a handler that stores data and then throws" $ withLeak $ \env -> do
+            _ <- legacyCall env 2 "leaky-throw"
+            plainHasNoData env
+        it "after a handler that stores data and then succeeds" $ withLeak $ \env -> do
+            _ <- legacyCall env 3 "leaky-success"
+            plainHasNoData env
+        it "after a handler that stores data and then raises an exception" $ withLeak $ \env -> do
+            _ <- try @SomeException (legacyCall env 4 "leaky-exception")
+            plainHasNoData env
+        it "after a modern request that stores data and then throws or asks" $ withLeak $ \env -> do
+            _ <- postModern env (modernReq 5 "tools/call" ["name" .= ("leaky-throw" :: Text)])
+            plainHasNoData env
+            _ <- postModern env (modernReq 6 "tools/call" ["name" .= ("leaky-ask" :: Text)])
+            plainHasNoData env
+
+    describe "stdio transport" $ do
+        let withLeakStdio k = do
+                st <- newLeakState
+                withStdioServerState st k
+            plainHasNoData h_read h_write = do
+                sendMsg h_write (toJSON (createCallToolRequest 99 "leaky-plain" []))
+                m <- recvValue h_read
+                (field "error" m >>= field "message") `shouldBe` Just "Leaky"
+                (field "error" m >>= field "data") `shouldBe` Nothing
+            answerServer h_read h_write answer = do
+                req <- recvValue h_read
+                field "method" req `shouldBe` Just "roots/list"
+                sendMsg h_write (answer (field "id" req))
+        it "after a continuation that stores data and then fails (the reported case)" $ withLeakStdio $ \(h_read, h_write) -> do
+            sendMsg h_write (toJSON createInitializeRequest)
+            _ <- recvValue h_read
+            sendMsg h_write (toJSON (createCallToolRequest 1 "leaky-ask-throw" []))
+            answerServer h_read h_write $ \i -> object ["jsonrpc" .= ("2.0" :: Text), "id" .= i, "result" .= object ["roots" .= ([] :: [Value])]]
+            final <- recvValue h_read
+            (field "error" final >>= field "code") `shouldBe` Just (num iNTERNAL_ERROR)
+            plainHasNoData h_read h_write
+        it "after a client error, a throw, a success and a modern request" $ withLeakStdio $ \(h_read, h_write) -> do
+            sendMsg h_write (toJSON createInitializeRequest)
+            _ <- recvValue h_read
+            sendMsg h_write (toJSON (createCallToolRequest 2 "leaky-ask" []))
+            answerServer h_read h_write $ \i -> object ["jsonrpc" .= ("2.0" :: Text), "id" .= i, "error" .= object ["code" .= (-1 :: Int), "message" .= ("no" :: Text)]]
+            _ <- recvValue h_read
+            plainHasNoData h_read h_write
+            forM_ ["leaky-throw", "leaky-success"] $ \n -> do
+                sendMsg h_write (toJSON (createCallToolRequest 3 n []))
+                _ <- recvValue h_read
+                plainHasNoData h_read h_write
+            sendMsg h_write (modernReq 4 "tools/call" ["name" .= ("leaky-throw" :: Text)])
+            _ <- recvValue h_read
+            plainHasNoData h_read h_write
+  where
+    recvValue :: Handle -> IO Value
+    recvValue h = do
         line <- BSC.hGetLine h
         case Aeson.eitherDecodeStrict' line of
             Right v -> pure v

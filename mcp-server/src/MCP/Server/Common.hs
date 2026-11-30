@@ -62,6 +62,7 @@ module MCP.Server.Common (
     redactCredentialHeaders,
     withRequestContext,
     takeErrorData,
+    withClearedErrorData,
 
     -- * HTTP header values
     requestHeaderValue,
@@ -1105,6 +1106,22 @@ takeErrorData res = do
         (ProcessRPCError code msg, Just (code', msg', err_data))
             | code == code' && msg == msg' -> Just err_data
         _ -> Nothing
+
+{- | Run one step of a request on the server state with 'mcp_error_data'
+cleared before and after, whatever the step's outcome: a result, a
+JSON-RPC error, a 'Left' from a continuation or a server error.  The
+transports run every handler call (the request's own and each
+'ProcessClientInput' continuation) through it, so data set by one request
+can never be attached to another, even when the step ends without
+'takeErrorData' matching it.  (If the step throws an exception, its state
+is discarded and the caller's, in which the field is clear, stays.)
+-}
+withClearedErrorData :: StateT MCPServerState IO a -> StateT MCPServerState IO a
+withClearedErrorData action = do
+    modify $ \st -> st{mcp_error_data = Nothing}
+    res <- action
+    modify $ \st -> st{mcp_error_data = Nothing}
+    return res
 
 {- | Answer a @resources\/read@ (or another request about a resource) for a
 URI that names no resource, with the error code of the request's era and

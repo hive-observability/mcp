@@ -156,8 +156,9 @@ serveStdio h_in h_out initial_state = do
         -- (restored again by withRequestContext)
         ((res, err_data), new_st) <-
             flip runStateT cur_st $
-                withRequestContext ctx $
-                    processMethod initialized method params >>= \r -> (,) r <$> takeErrorData r
+                withClearedErrorData $
+                    withRequestContext ctx $
+                        processMethod initialized method params >>= \r -> (,) r <$> takeErrorData r
         writeIORef state_ref new_st
 
         -- A successful initialize sets the context of every later legacy
@@ -201,8 +202,9 @@ serveStdio h_in h_out initial_state = do
                         cur_st <- readIORef state_ref
                         (outcome, new_st) <-
                             flip runStateT cur_st $
-                                withRequestContext (modernRequestContext meta Nothing) $
-                                    runModernRequest method params
+                                withClearedErrorData $
+                                    withRequestContext (modernRequestContext meta Nothing) $
+                                        runModernRequest method params
                         writeIORef state_ref new_st
                         case outcome of
                             ModernReply (Right v) ->
@@ -281,9 +283,10 @@ serveStdio h_in h_out initial_state = do
                     cur_st <- readIORef state_ref
                     ((cont_result, cont_data), new_st) <-
                         runStateT
-                            ( withRequestContext ctx $
-                                runExceptT (ci_cont result) >>= \r ->
-                                    (,) r <$> either (const (pure Nothing)) takeErrorData r
+                            ( withClearedErrorData $
+                                withRequestContext ctx $
+                                    runExceptT (ci_cont result) >>= \r ->
+                                        (,) r <$> takeErrorData (either ProcessServerError (\cont_res -> cont_res) r)
                             )
                             cur_st
                     writeIORef state_ref new_st
