@@ -11,6 +11,10 @@
   instance can be plugged in (for example an opaque-token lookup).
 
 ### Fixed
+- `withToolHandlers` answers a `tools/call` for an unknown tool name with
+  JSON-RPC error `-32602` (invalid params), as the `2025-06-18` specification
+  shows, instead of `-32601` (method not found). The message text
+  (`Tool not found: <name>`) is unchanged.
 - The test suite and the example server compile again: both now declare
   `type instance MCPAuth = '[JWT]`.
 - Documentation (READMEs, haddocks, package description) describes `MCPAuth`

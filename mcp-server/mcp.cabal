@@ -108,6 +108,7 @@ test-suite test-mcp
     Main.hs
 
   other-modules:
+    MCP.CommonSpec
     MCP.Integration
     MCP.SimpleHTTPIntegration
     MCP.StdioIntegration

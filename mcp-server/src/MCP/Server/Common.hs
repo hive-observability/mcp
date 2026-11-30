@@ -186,7 +186,13 @@ toolHandler name desc input handler =
         , tool_handler = handler
         }
 
--- | Create the raw process handlers from a list of tool handlers.
+{- | Create the raw process handlers from a list of tool handlers.
+
+The resulting @tools\/call@ handler answers a call to a tool name that is
+not in the list with JSON-RPC error @-32602@ ('iNVALID_PARAMS'), as the
+@2025-06-18@ specification does, and a call that omits arguments listed as
+@required@ in the tool's input schema with @-32602@ as well.
+-}
 withToolHandlers :: [ToolHandler] -> ProcessHandlers -> ProcessHandlers
 withToolHandlers ths ph =
     ph
@@ -222,7 +228,10 @@ withToolHandlers ths ph =
     call_handler :: CallToolParams -> MCPServerT (ProcessResult CallToolResult)
     call_handler CallToolParams{name = t_name, arguments = args} =
         case Map.lookup t_name tool_map of
-            Nothing -> return $ ProcessRPCError mETHOD_NOT_FOUND ("Tool not found: " <> t_name)
+            -- The 2025-06-18 specification answers an unknown tool name with
+            -- "invalid params": the method exists, its argument does not.
+            Nothing ->
+                return $ ProcessRPCError iNVALID_PARAMS ("Tool not found: " <> t_name)
             Just ToolHandler{tool_input = InputSchema{required = required}, tool_handler = handler} ->
                 -- Handle missing arguments
                 case (args, required) of
