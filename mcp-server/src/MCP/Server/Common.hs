@@ -470,6 +470,7 @@ initMCPServerState init_state handler_init handler_finalize server_caps impl ins
         , mcp_origin_policy = OriginRejectAll
         , mcp_cache_policy = const defaultCachePolicy
         , mcp_error_data = Nothing
+        , mcp_listen_max_lifetime_ms = Just 900000
         }
 
 {- | The caching hints of one method's results (revision @2026-07-28@), see
@@ -996,6 +997,15 @@ data MCPServerState = MCPServerState
     -- ('takeErrorData') and attach it only when the request ends with
     -- exactly that error, so it never outlives the request and never
     -- lands on a different error.
+    , mcp_listen_max_lifetime_ms :: Maybe Int
+    -- ^ How long, in milliseconds, an accepted @subscriptions\/listen@
+    -- stream (revision @2026-07-28@, HTTP) stays open at most before the
+    -- server ends it gracefully (the JSON-RPC response to the listen
+    -- request, after which a client may listen again); 'Nothing' for no
+    -- limit.  'initMCPServerState' sets 15 minutes.  Each open stream holds
+    -- one connection and one thread; the library sends no change
+    -- notifications on it yet, only keep-alive comments every 15 seconds.
+    -- The stdio transport sends the acknowledgement only and ignores this.
     }
 
 {- | Normalize @_meta@ fields in JSON-RPC responses.

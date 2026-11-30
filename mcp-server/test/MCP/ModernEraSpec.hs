@@ -1059,6 +1059,49 @@ listenSpec = describe "subscriptions/listen" $ do
         app <- fst <$> transport_app simpleTransport st
         resp <- send app HTTP.methodPost "/mcp" (modernHeaders "subscriptions/listen" Nothing) (encode listen_req)
         errorCodeOf 404 (num 90) resp `shouldReturn` mETHOD_NOT_FOUND
+    forM_ [authTransport, simpleTransport] $ \t ->
+        it ("requires a notifications object (" <> transport_name t <> ")") $ do
+            (st, _) <- newModernState
+            (app, auth) <- transport_app t st
+            forM_ [[], ["notifications" .= True]] $ \ps -> do
+                resp <- send app HTTP.methodPost "/mcp" (modernHeaders "subscriptions/listen" Nothing <> auth) (encode (modernReq 91 "subscriptions/listen" ps))
+                errorCodeOf 200 (num 91) resp `shouldReturn` iNVALID_PARAMS
+    it "ends the subscription gracefully when its lifetime has passed" $ do
+        (st, _) <- newModernState
+        modifyMVar_ st $ \s -> pure s{mcp_listen_max_lifetime_ms = Just 1}
+        resp <- core st (modernHeaders "subscriptions/listen" Nothing) listen_req
+        case mcp_http_response_body resp of
+            MCPHTTPBodySSE stream -> do
+                msgs <- runStream (20 :: Int) stream
+                map toJSON msgs
+                    `shouldBe` [ toJSON (subscriptionAcknowledgement (RequestId (toJSON (90 :: Int))))
+                               , object
+                                    [ "jsonrpc" .= ("2.0" :: Text)
+                                    , "id" .= (90 :: Int)
+                                    , "result"
+                                        .= object
+                                            [ "resultType" .= ("complete" :: Text)
+                                            , "_meta"
+                                                .= object
+                                                    [ "io.modelcontextprotocol/subscriptionId" .= (90 :: Int)
+                                                    , "io.modelcontextprotocol/serverInfo" .= expectedServerInfo
+                                                    ]
+                                            ]
+                                    ]
+                               ]
+            _ -> expectationFailure "expected an SSE stream"
+  where
+    -- Run a stream to its end (at most n steps), collecting its messages.
+    runStream n stream
+        | n <= 0 = fail "the stream did not end"
+        | otherwise = case stream of
+            EventStop -> pure []
+            EventYield m rest -> (m :) <$> runStream (n - 1) rest
+            EventKeepAlive rest -> runStream (n - 1) rest
+            EventAwait next -> next >>= runStream (n - 1)
+            EventScoped acquire -> do
+                (rest, release) <- acquire
+                runStream (n - 1) rest <* release
 
 -- ---------------------------------------------------------------------------
 -- stdio
@@ -1159,6 +1202,9 @@ stdioSpec = describe "stdio transport" $ do
         (field "error" d >>= field "data") `shouldBe` Nothing
 
     it "acknowledges subscriptions/listen" $ withServer $ \(h_read, h_write, _) -> do
+        sendMsg h_write (modernReq 4 "subscriptions/listen" [])
+        bad <- recv h_read
+        (field "error" bad >>= field "code") `shouldBe` Just (num iNVALID_PARAMS)
         sendMsg h_write (modernReq 5 "subscriptions/listen" ["notifications" .= object ["toolsListChanged" .= True]])
         ack <- recv h_read
         field "method" ack `shouldBe` Just "notifications/subscriptions/acknowledged"

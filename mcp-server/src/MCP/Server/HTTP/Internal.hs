@@ -90,7 +90,11 @@ Modern era (@2026-07-28@), checked in this order:
    @400@ for @-32020@, @-32021@ and @-32022@.  An accepted
    @subscriptions\/listen@ is answered with an SSE stream instead: the
    acknowledgement, then an SSE comment every 15 seconds to keep the
-   connection open, until the client closes it.
+   connection open, until the client closes it or 'mcp_listen_max_lifetime_ms'
+   has passed, when the server ends the subscription gracefully (the
+   JSON-RPC response to the listen request).  Each open stream holds a
+   connection and a thread; the library sends no change notifications on
+   it yet.
 
 Server-to-client requests do not exist in the modern era: a handler that
 returns 'ProcessClientInput' for a modern request ends it with an error
@@ -129,6 +133,7 @@ module MCP.Server.HTTP.Internal (
 
 import Control.Applicative ((<|>))
 import Control.Concurrent (threadDelay)
+import GHC.Clock (getMonotonicTimeNSec)
 import Control.Concurrent.MVar
 import Control.Exception (finally, mask, uninterruptibleMask_)
 import Control.Monad (when)
@@ -268,8 +273,9 @@ data MCPEventStream
       Known limitation: under Warp, a client that silently disconnects while
       the stream waits (neither reading nor writing) is not detected, so no
       exception arrives and the release action does not run until the wait
-      ends.  Detecting that would need a wait timeout or keep-alive writes,
-      which this module does not provide.
+      ends.  Detecting that would need a wait timeout or keep-alive writes;
+      only the @subscriptions\/listen@ stream writes keep-alives
+      ('EventKeepAlive'), a wait for a client's answer has neither.
       -}
       EventScoped (IO (MCPEventStream, IO ()))
 
@@ -580,14 +586,15 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
                         case outcome of
                             ModernReply (Right v) -> encode v
                             ModernReply (Left e) -> encode e
-                            ModernListen -> "subscription"
+                            ModernListen _ -> "subscription"
                     finalize
+                    st_now <- readMVar state_var
                     return $ case outcome of
                         ModernReply (Right v) ->
                             jsonResponse status200 $
                                 ResponseMessage (JSONRPCResponse rPC_VERSION req_id v)
                         ModernReply (Left err) -> jsonError (modernErrorStatus err) req_id err
-                        ModernListen ->
+                        ModernListen lifetime ->
                             MCPHTTPResponse
                                 { mcp_http_status = status200
                                 , mcp_http_response_headers =
@@ -596,7 +603,8 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
                                     ]
                                 , mcp_http_response_body =
                                     MCPHTTPBodySSE $
-                                        EventYield (subscriptionAcknowledgement req_id) keepAlive
+                                        EventYield (subscriptionAcknowledgement req_id) $
+                                            listenRest lifetime (subscriptionClosure st_now req_id)
                                 }
         required_media
             | method == "subscriptions/listen" = "text" // "event-stream"
@@ -754,10 +762,34 @@ when the header is absent, so naming it explicitly is tolerated too.
 legacyHeaderVersions :: [Text]
 legacyHeaderVersions = sUPPORTED_LEGACY_PROTOCOL_VERSIONS <> ["2025-03-26"]
 
--- | The rest of an accepted @subscriptions\/listen@ stream: a keep-alive
--- comment every 15 seconds, until the client closes the connection.
-keepAlive :: MCPEventStream
-keepAlive = EventAwait (threadDelay 15000000 >> return (EventKeepAlive keepAlive))
+{- | The rest of an accepted @subscriptions\/listen@ stream after its
+acknowledgement: a keep-alive comment every 15 seconds until the client
+closes the connection or, when a maximum lifetime (milliseconds) is given,
+until it has passed; then the closing message (the response to the listen
+request) and the end of the stream.
+-}
+listenRest :: Maybe Int -> JSONRPCMessage -> MCPEventStream
+listenRest Nothing _ = forever_
+  where
+    forever_ = EventAwait (threadDelay keepAliveMicros >> return (EventKeepAlive forever_))
+listenRest (Just lifetime_ms) closing = EventAwait $ do
+    start <- getMonotonicTimeNSec
+    let deadline = start + fromIntegral (max 0 lifetime_ms) * 1000000
+        go = EventAwait $ do
+            now <- getMonotonicTimeNSec
+            if now >= deadline
+                then return (EventYield closing EventStop)
+                else do
+                    threadDelay (min keepAliveMicros (fromIntegral ((deadline - now) `div` 1000)))
+                    later <- getMonotonicTimeNSec
+                    return $
+                        if later >= deadline
+                            then EventYield closing EventStop
+                            else EventKeepAlive go
+    return go
+
+keepAliveMicros :: Int
+keepAliveMicros = 15000000
 
 -- | The HTTP status of a modern request's JSON-RPC error.
 modernErrorStatus :: JSONRPCErrorInfo -> Status

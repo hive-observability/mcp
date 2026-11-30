@@ -73,6 +73,7 @@ module MCP.Server.Modern (
     hasSubscribableCapability,
     discoverResult,
     subscriptionAcknowledgement,
+    subscriptionClosure,
 
     -- * Results and errors
     modernResultValue,
@@ -247,9 +248,12 @@ data ModernOutcome
       ModernReply (Either JSONRPCErrorInfo Aeson.Value)
     | {- | @subscriptions\/listen@ was accepted: the transport sends
       'subscriptionAcknowledgement' and then keeps the subscription open
-      (with no notifications to deliver) until the client ends it.
+      (with no notifications to deliver) until the client ends it or, on
+      HTTP, the given maximum lifetime in milliseconds
+      ('mcp_listen_max_lifetime_ms', 'Nothing' for unlimited) has passed;
+      the server then ends it gracefully with 'subscriptionClosure'.
       -}
-      ModernListen
+      ModernListen (Maybe Int)
 
 {- | Methods that revision @2026-07-28@ removed.  A modern request for one
 of them is answered with @-32601@ (method not found) before any handler,
@@ -307,8 +311,12 @@ established).  The method set of the modern era is decided here, before
 
 * a method in 'removedInModernEra': @-32601@;
 * @server\/discover@: 'discoverResult';
-* @subscriptions\/listen@: 'ModernListen' when
-  'hasSubscribableCapability', @-32601@ otherwise;
+* @subscriptions\/listen@: @-32601@ unless 'hasSubscribableCapability' (a
+  deliberate reading of the schema's @MethodNotFoundError@, which covers
+  \"one gated behind a server capability the server did not advertise\":
+  without @listChanged@ or @resources.subscribe@ there is nothing to
+  listen to); then @-32602@ unless @params.notifications@ is an object
+  (the filter is required); then 'ModernListen';
 * anything else: the handlers, as 'processMethod' routes them (the
   'fallbackHandler' is consulted exactly when the library has no handler of
   its own for the method, e.g. for extension methods; never gated on
@@ -325,10 +333,14 @@ runModernRequest mthd params
         return $ ModernReply $ Right $ modernResultValue st mthd $ toJSON $ discoverResult st
     | mthd == "subscriptions/listen" = do
         caps <- gets mcp_server_capabilities
-        return $
-            if hasSubscribableCapability caps
-                then ModernListen
-                else ModernReply (Left methodNotFound)
+        lifetime <- gets mcp_listen_max_lifetime_ms
+        return $ case params of
+            _ | not (hasSubscribableCapability caps) -> ModernReply (Left methodNotFound)
+            Aeson.Object o | Just (Aeson.Object _) <- KM.lookup "notifications" o -> ModernListen lifetime
+            _ ->
+                ModernReply $
+                    Left $
+                        JSONRPCErrorInfo iNVALID_PARAMS "Invalid params: params.notifications must be an object" Nothing
     | otherwise = do
         res <- processMethod True mthd params
         err_data <- takeErrorData res
@@ -371,6 +383,19 @@ with the given id, tagged with it in
 @notifications@ filter is empty: the library delivers no change
 notifications, so it agrees to none of the types a client asks for.
 -}
+{- | The message that ends a @subscriptions\/listen@ subscription on the
+server's initiative (graceful closure): the JSON-RPC response to the
+listen request, a complete result whose @_meta@ carries the
+@io.modelcontextprotocol\/subscriptionId@ (the request's id) and the server
+info.
+-}
+subscriptionClosure :: MCPServerState -> RequestId -> JSONRPCMessage
+subscriptionClosure st req_id@(RequestId sub_id) =
+    ResponseMessage $
+        JSONRPCResponse rPC_VERSION req_id $
+            modernResultValue st "subscriptions/listen" $
+                object ["_meta" .= object [Key.fromText mETA_SUBSCRIPTION_ID .= sub_id]]
+
 subscriptionAcknowledgement :: RequestId -> JSONRPCMessage
 subscriptionAcknowledgement (RequestId sub_id) =
     NotificationMessage $

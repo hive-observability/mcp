@@ -208,7 +208,7 @@ serveStdio h_in h_out initial_state = do
                             ModernReply (Right v) ->
                                 writeMsg $ ResponseMessage $ JSONRPCResponse rPC_VERSION req_id v
                             ModernReply (Left err) -> writeError req_id err
-                            ModernListen -> writeMsg (subscriptionAcknowledgement req_id)
+                            ModernListen _ -> writeMsg (subscriptionAcknowledgement req_id)
                         finalize state_ref
       where
         invalidMeta err = writeError req_id $ JSONRPCErrorInfo iNVALID_PARAMS ("Invalid params: " <> err) Nothing

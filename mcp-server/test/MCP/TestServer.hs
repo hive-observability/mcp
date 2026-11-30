@@ -504,6 +504,7 @@ createTestServerState = do
             , mcp_origin_policy = OriginRejectAll
             , mcp_cache_policy = const defaultCachePolicy
             , mcp_error_data = Nothing
+            , mcp_listen_max_lifetime_ms = Just 900000
             }
 
 -- ** Application Setup
