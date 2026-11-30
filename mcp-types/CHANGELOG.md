@@ -1,8 +1,20 @@
 # Changelog
 
-## Unreleased
+## 0.2.0.0
 
 ### Added
+- Types of MCP revision `2026-07-28`: `DiscoverResult` (the answer to
+  `server/discover`: `supportedVersions`, `capabilities`, `instructions`,
+  `resultType`, `ttlMs`, `cacheScope`, `_meta`) and `CacheScope`
+  (`CachePublic` / `CachePrivate`, encoded as `"public"` / `"private"`).
+- Constants in `MCP.Protocol`: `mODERN_PROTOCOL_VERSION` (`"2026-07-28"`),
+  `sUPPORTED_MODERN_PROTOCOL_VERSIONS`, `sUPPORTED_LEGACY_PROTOCOL_VERSIONS`
+  (`2025-03-26`, `2025-06-18`, `2025-11-25`), the error codes
+  `hEADER_MISMATCH` (-32020), `mISSING_REQUIRED_CLIENT_CAPABILITY` (-32021)
+  and `uNSUPPORTED_PROTOCOL_VERSION` (-32022), and the reserved `_meta` keys
+  (`mETA_PROTOCOL_VERSION`, `mETA_CLIENT_CAPABILITIES`, `mETA_CLIENT_INFO`,
+  `mETA_LOG_LEVEL`, `mETA_SERVER_INFO`, `mETA_SUBSCRIPTION_ID`).
+  `pROTOCOL_VERSION` keeps its value, `"2025-06-18"`.
 - `extensions :: Maybe (Map Text Value)` on `ServerCapabilities` and
   `ClientCapabilities`: the MCP extensions (revision `2026-07-28`) a server
   or client supports, keyed by extension identifier (for example
@@ -11,6 +23,10 @@
   encode exactly as before.
 
 ### Changed
+- The new exports can clash with names in modules that import `MCP.Types`
+  or `MCP.Protocol` unqualified and without an import list (for example a
+  local `ttlMs`, `cacheScope` or `resultType` is now ambiguous or, under
+  `-Wall`, shadows a record field). JSON of existing types is unchanged.
 - **Breaking** (source only): both records have one more field. Record
   construction with field names needs `extensions = Nothing` (a missing field
   is a warning, an error under `-Werror`); positional construction

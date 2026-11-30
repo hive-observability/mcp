@@ -794,7 +794,7 @@ caching hints @ttlMs@ and @cacheScope@, and like every result of that
 revision a @resultType@.
 
 The server identifies itself in
-@_meta[\"io.modelcontextprotocol\/serverInfo\"]@ (see 'mETA_SERVER_INFO'),
+@_meta[\"io.modelcontextprotocol\/serverInfo\"]@ (see @mETA_SERVER_INFO@),
 not in a member of its own.
 -}
 data DiscoverResult = DiscoverResult

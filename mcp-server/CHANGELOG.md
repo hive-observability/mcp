@@ -1,8 +1,77 @@
 # Changelog
 
-## Unreleased
+## 0.4.0.0
+
+This release brings the library from MCP revision `2025-06-18` to serving
+`2025-06-18` and the stateless `2026-07-28` side by side. It collects the
+breaking changes of four steps: the configurable authentication scheme, the
+rewritten HTTP transport core, the extension points (request context,
+catch-all handler, `extensions`), and the new revision. Requires
+`mcp-types` 0.2.
 
 ### Added
+- **MCP revision `2026-07-28`** (the stateless, "modern" era), served next to
+  `2025-06-18` on the same endpoint, by both HTTP transports and by stdio,
+  with the same handlers. A request is modern when its `params._meta` names
+  `io.modelcontextprotocol/protocolVersion` or its method is
+  `server/discover` (on HTTP also when its `MCP-Protocol-Version` header
+  names `2026-07-28`); every other request is served as before. For a modern
+  request:
+  - the per-request `_meta` is validated (`protocolVersion` and
+    `clientCapabilities` required, `logLevel` optional; `-32602`, HTTP `400`
+    otherwise) and becomes the request context (`ModernEra`, version, typed
+    and raw capabilities, log level, headers); nothing stored by a legacy
+    `initialize` or `logging/setLevel` is read or changed, and
+    `mcp_handler_init` does not run;
+  - on HTTP the headers are checked against the body: `MCP-Protocol-Version`,
+    `Mcp-Method`, and `Mcp-Name` for `tools/call`, `prompts/get` and
+    `resources/read` (Base64 sentinel values decoded); a missing, mismatched
+    or malformed header is `-32020` with `400`. Then an unsupported version
+    is `-32022` with `data.supported` and `data.requested` and `400`, and an
+    `Accept` without `application/json` is `406`;
+  - the answer is one JSON-RPC response with `Content-Type:
+    application/json` (HTTP `404` for `-32601`, `400` for `-32020`, `-32021`,
+    `-32022`, `200` otherwise); a request id of `null` is `-32600`;
+  - `server/discover` is answered by the library (`supportedVersions:
+    ["2026-07-28"]`, capabilities with `extensions`, instructions, caching
+    hints, server info);
+  - `initialize`, `ping`, `logging/setLevel`, `resources/subscribe` and
+    `resources/unsubscribe` are `-32601`;
+  - `subscriptions/listen` is `-32601` when the server advertises nothing to
+    subscribe to, and otherwise acknowledged with an empty filter on an SSE
+    stream that stays open (keep-alive comments every 15 seconds) until the
+    client closes it; stdio sends the acknowledgement only;
+  - results carry `resultType: "complete"`,
+    `_meta["io.modelcontextprotocol/serverInfo"]`, and on the cacheable
+    methods `ttlMs` and `cacheScope`, each only where the handler did not set
+    it; `_meta` objects stay `_meta`;
+  - the error codes the revision forbids are not sent: a handler's `-32002`
+    becomes `-32602`, `-32042` and undefined codes from `-32099` to `-32020`
+    become `-32603`;
+  - a handler's `ProcessClientInput` ends the request with `-32021` (the
+    client did not declare `sampling`, `elicitation` or `roots`) or `-32603`:
+    the revision has no server-to-client requests, and multi round-trip
+    requests are not supported yet.
+- `MCP.Server.Modern`: what the transports share for the new revision
+  (`requestEra`, `parseRequestMeta`, `modernRequestContext`,
+  `unsupportedVersionError`, `runModernRequest`, `discoverResult`,
+  `modernResultValue`, `modernErrorInfo`, `clientInputUnsupported`, ...).
+  Applications do not need it.
+- Caching hints: `MCPServerState` fields `mcp_cache_ttl_ms` (default `0`)
+  and `mcp_cache_scope` (default `CachePrivate`), sent as `ttlMs` and
+  `cacheScope` on the cacheable results of modern requests.
+- Error helpers in `MCP.Server.Common`: `rpcErrorWithData` (a JSON-RPC error
+  with `data`, carried in the new state field `mcp_error_data` and read by
+  the transports with `takeErrorData`), `resourceNotFound` (`-32602` in the
+  modern era, `-32002` in the legacy one, both with the URI in `data`),
+  `requireClientCapabilities` and `missingClientCapabilities` (`-32021` with
+  `data.requiredCapabilities`).
+- `MCP.Server.HTTP.Internal`: `modernHeaderMismatch`, `decodeHeaderValue`,
+  and the `MCPEventStream` step `EventKeepAlive`.
+- The example server advertises a vendor extension served by the
+  `fallbackHandler`, sets caching hints, restricts the unauthenticated mode
+  to localhost origins, and has a `--conformance` mode with the fixtures of
+  the official MCP conformance suite.
 - Optional `Origin` validation for the HTTP transports: the new field
   `mcp_origin_validator :: Maybe (Text -> Bool)` of `MCPServerState`. When it
   is `Just allowed`, a request whose `Origin` header is present and not
@@ -24,10 +93,11 @@
   and the HTTP request headers; each is `Nothing` when unknown. Every
   transport sets it before a handler runs, including the continuation of a
   `ProcessClientInput`, and clears it afterwards, also when the handler
-  fails or throws. In this version every request is `LegacyEra`; the HTTP
-  transports fill in the headers and the `MCP-Protocol-Version` header's
-  value (client capabilities are unknown there: there are no sessions), the
-  stdio transport the version and capabilities of `initialize`. Also new:
+  fails or throws. For a legacy request the HTTP transports fill in the
+  headers and the `MCP-Protocol-Version` header's value (client
+  capabilities are unknown there: there are no sessions), the stdio
+  transport the version and capabilities of `initialize`; a modern request's
+  context comes from its `_meta` (see above). Also new:
   `legacyRequestContext`, `withRequestContext` (for applications that call
   `processMethod` directly), `MCP.Server.HTTP.Internal.httpRequestContext`,
   and the `MCPServerState` fields `mcp_request_context`,
@@ -52,6 +122,23 @@
   the JSON when `Nothing`; see the `mcp-types` changelog.
 
 ### Changed
+- A legacy HTTP message whose `MCP-Protocol-Version` header names a revision
+  other than `2025-03-26`, `2025-06-18` and `2025-11-25` is answered with
+  `400` and JSON-RPC error `-32600` (`data.supported`, `data.requested`), as
+  `2025-06-18` requires; without the header nothing changes. A header that
+  names `2026-07-28` makes the request modern (a request without `_meta` is
+  then `-32602`).
+- `withToolHandlers`: a modern request that misses required arguments gets a
+  tool result with `isError: true` naming them; legacy requests (and direct
+  `processMethod` calls without a request context) keep getting `-32602`.
+- The legacy transports attach `mcp_error_data` as the `data` of a
+  `ProcessRPCError`; it is only set by the new helpers, so existing handlers
+  send the same bytes as before.
+- **Breaking** (`MCP.Server.HTTP.Internal`): `MCPEventStream` has a new
+  constructor, `EventKeepAlive`; code that consumes a stream by pattern
+  matching must handle it (write an SSE comment).
+- `mcp` depends on `base64-bytestring` (`>=1.2 && <1.3`) to decode Base64
+  header values; it was already a transitive dependency through `jose`.
 - **Breaking**: the authentication scheme of the authenticated HTTP transport
   (`MCPAPI` / `mcpAPI`) is no longer hard-coded to JWT. `MCPAPI` now uses
   `Auth MCPAuth MCPHandlerUser`, where `MCPAuth :: [Type]` is a new open type
@@ -149,6 +236,24 @@
   `jsonrpc` is not `"2.0"` with `400` / `-32600` (requests already were).
 
 ### Migration
+- `MCPServerState` has three more fields, `mcp_cache_ttl_ms`,
+  `mcp_cache_scope` and `mcp_error_data`. `initMCPServerState` keeps its
+  arguments (`0`, `CachePrivate`, `Nothing`); code that builds the record
+  with record syntax adds them.
+- Nothing is needed to serve modern clients: existing handlers are reached
+  by both eras. Things to check:
+  - handlers that answer a missing resource or prompt with a code of their
+    own: use `resourceNotFound`, or `-32602`, which both revisions accept;
+  - handlers that return `ProcessClientInput`: modern clients cannot answer
+    it (see above);
+  - `mcp_handler_init` does not run for modern clients: initialise the
+    handler state in `initMCPServerState`, and use `getCurrentUser` for
+    identity;
+  - raise `mcp_cache_ttl_ms` when your tool, prompt and resource lists are
+    static, and set `mcp_cache_scope = CachePublic` only when they are the
+    same for every user;
+  - advertising `listChanged` (or `resources.subscribe`) makes the server
+    accept `subscriptions/listen` streams, which never carry a notification.
 - Applications serving `MCPAPI` must add exactly one instance. To keep the
   previous JWT behaviour (with `DataKinds` and `TypeFamilies` enabled):
 
