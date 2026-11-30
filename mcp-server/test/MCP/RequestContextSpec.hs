@@ -36,6 +36,7 @@ import Data.Aeson (object, toJSON, (.=))
 import Data.Aeson qualified as Aeson
 import Data.ByteString.Char8 qualified as BS
 import Data.IORef
+import Data.List (isInfixOf)
 import Data.Map qualified as Map
 import Data.Text (Text)
 import MCP.HTTPConformance (
@@ -140,6 +141,7 @@ requestContextSpec = describe "Per-request context" $ do
     forM_ [authTransport, simpleTransport] httpSpec
     stdioSpec
     directSpec
+    redactionSpec
 
 -- | The user an authenticated test request carries (see 'authTransport').
 expectedUser :: Transport -> Maybe TestUser
@@ -385,3 +387,55 @@ directSpec = describe "withRequestContext" $ do
         seen <- newIORef []
         _ <- runStateT (call "context-tool") (contextState seen)
         fmap snd <$> readIORef seen `shouldReturn` [Nothing]
+
+-- | Credentials in the headers do not show up in @show ctx@.
+redactionSpec :: Spec
+redactionSpec = describe "redaction of credential headers" $ do
+    let hdrs :: [HTTP.Header]
+        hdrs =
+            [ ("Content-Type", "application/json")
+            , ("Authorization", "Bearer secret-bearer")
+            , ("proxy-authorization", "Basic secret-proxy")
+            , ("COOKIE", "session=secret-cookie")
+            , ("X-Api-Key", "secret-api-key")
+            , ("X-Session-Token", "secret-session")
+            , ("x-client-secret", "secret-client")
+            , ("MCP-Protocol-Version", "2025-06-18")
+            ]
+        ctx = legacyRequestContext{request_http_headers = Just hdrs}
+
+    it "redactCredentialHeaders replaces credential values, case-insensitively" $
+        redactCredentialHeaders hdrs
+            `shouldBe` [ ("Content-Type", "application/json")
+                       , ("Authorization", "<redacted>")
+                       , ("proxy-authorization", "<redacted>")
+                       , ("COOKIE", "<redacted>")
+                       , ("X-Api-Key", "<redacted>")
+                       , ("X-Session-Token", "<redacted>")
+                       , ("x-client-secret", "<redacted>")
+                       , ("MCP-Protocol-Version", "2025-06-18")
+                       ]
+
+    it "show does not contain any credential" $ do
+        let shown = show ctx
+        filter (`isInfixOf` shown) ["secret-bearer", "secret-proxy", "secret-cookie", "secret-api-key", "secret-session", "secret-client"]
+            `shouldBe` []
+        "<redacted>" `isInfixOf` shown `shouldBe` True
+        "2025-06-18" `isInfixOf` shown `shouldBe` True
+
+    it "keeps the real values readable through the field" $
+        request_http_headers ctx `shouldBe` Just hdrs
+
+    it "redacts the bearer token a handler sees on the authenticated transport" $ do
+        seen <- newIORef []
+        st <- httpState (contextHandlers seen)
+        (app, auth) <- transport_app authTransport st
+        _ <- postJSON app auth (callTool 1 "context-tool")
+        obs <- readIORef seen
+        case obs of
+            [(_, Just c)] -> do
+                let token = maybe "" BS.unpack (lookup "Authorization" auth)
+                token `shouldStartWith` "Bearer "
+                (request_http_headers c >>= lookup "Authorization") `shouldBe` lookup "Authorization" auth
+                token `isInfixOf` show c `shouldBe` False
+            other -> expectationFailure ("expected one observation, got " <> show other)

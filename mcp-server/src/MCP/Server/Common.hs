@@ -46,6 +46,7 @@ module MCP.Server.Common (
     ProtocolEra (..),
     legacyRequestContext,
     getRequestContext,
+    redactCredentialHeaders,
     withRequestContext,
 
     -- * Type families
@@ -71,6 +72,8 @@ import Control.Monad.State.Lazy
 import Data.Aeson (Value, fromJSON, object, toJSON)
 import Data.Aeson qualified as Aeson
 import Data.Aeson.KeyMap qualified as KM
+import Data.ByteString qualified as BS
+import Data.CaseInsensitive qualified as CI
 import Data.IntMap (IntMap)
 import Data.IntMap qualified as IM
 import Data.Map (Map)
@@ -450,9 +453,13 @@ data RequestContext = RequestContext
     , request_protocol_version :: Maybe Text
     -- ^ The protocol version in effect for the request, if known
     , request_client_capabilities :: Maybe ClientCapabilities
-    {- ^ The client's capabilities, if known and decodable.  When the raw
-    capabilities do not decode as t'ClientCapabilities', this is 'Nothing'
-    while 'request_client_capabilities_raw' still holds them.
+    {- ^ The client's capabilities, if known and decodable.  In the
+    'LegacyEra' both capability fields come from @initialize@, which is
+    rejected when its capabilities do not decode, so they are either both
+    set or both 'Nothing'.  For requests whose capabilities arrive with the
+    request itself ('ModernEra', in @_meta@), this is 'Nothing' when they do
+    not decode as t'ClientCapabilities' while
+    'request_client_capabilities_raw' still holds them.
     -}
     , request_client_capabilities_raw :: Maybe Aeson.Value
     {- ^ The client's capabilities exactly as the client sent them, if known.
@@ -465,9 +472,54 @@ data RequestContext = RequestContext
     @logging\/setLevel@, which is kept in 'mcp_log_level'.
     -}
     , request_http_headers :: Maybe RequestHeaders
-    -- ^ All headers of the HTTP request; 'Nothing' on the stdio transport
+    {- ^ All headers of the HTTP request, unfiltered; 'Nothing' on the stdio
+    transport.  The list contains credentials, e.g. the @Authorization@
+    header with the bearer token on the authenticated transport, and
+    cookies.  Do not log it as it is: the t'Show' instance of
+    t'RequestContext' redacts credential-bearing headers (see
+    'redactCredentialHeaders'), the list itself does not.
+    -}
     }
-    deriving (Show, Eq)
+    deriving (Eq)
+
+{- | Like a derived instance, except that the values of credential-bearing
+headers in 'request_http_headers' are replaced by @\"<redacted>\"@ (see
+'redactCredentialHeaders'), so that logging @show ctx@ does not leak tokens.
+-}
+instance Show RequestContext where
+    showsPrec d ctx =
+        showParen (d >= 11) $
+            showString "RequestContext {request_era = "
+                . showsPrec 0 (request_era ctx)
+                . showString ", request_protocol_version = "
+                . showsPrec 0 (request_protocol_version ctx)
+                . showString ", request_client_capabilities = "
+                . showsPrec 0 (request_client_capabilities ctx)
+                . showString ", request_client_capabilities_raw = "
+                . showsPrec 0 (request_client_capabilities_raw ctx)
+                . showString ", request_log_level = "
+                . showsPrec 0 (request_log_level ctx)
+                . showString ", request_http_headers = "
+                . showsPrec 0 (redactCredentialHeaders <$> request_http_headers ctx)
+                . showString "}"
+
+{- | Replace the value of every credential-bearing header by
+@\"<redacted>\"@, keeping the header names and order.  A header counts as
+credential-bearing when its name, compared case-insensitively, is
+@Authorization@, @Proxy-Authorization@, @Cookie@ or @Set-Cookie@, or ends
+in @-Token@, @-Key@, @-Secret@ or @-Password@ (e.g. @X-Api-Key@).
+
+Use it before logging headers, e.g. those in 'request_http_headers'.
+-}
+redactCredentialHeaders :: RequestHeaders -> RequestHeaders
+redactCredentialHeaders = map redact
+  where
+    redact (name, value)
+        | isCredential (CI.foldedCase name) = (name, "<redacted>")
+        | otherwise = (name, value)
+    isCredential n =
+        n `elem` ["authorization", "proxy-authorization", "cookie", "set-cookie"]
+            || any (`BS.isSuffixOf` n) ["-token", "-key", "-secret", "-password"]
 
 {- | A 'LegacyEra' context in which nothing is known.  The transports start
 from it; applications that call 'processMethod' directly (for example in
