@@ -103,8 +103,13 @@
   (`ProcessClientInput`) no longer leaves the HTTP request waiting forever:
   it ends the request with `-32603` (`clientInputErrorInfo`); stdio answers
   the same case the same way (it used to send `-32603` with only the
-  client's message). An abandoned wait (client disconnect, timeout) no longer
-  leaves its entry in `mcp_pending_responses`.
+  client's message). The entry in `mcp_pending_responses` is now removed
+  when the answer arrives, when the response stream ends, or when the thread
+  serving it receives an exception; it used to stay when the stream ended
+  without an answer. Known limitation: a client that disconnects silently
+  while the server waits is not detected under Warp, so its entry and the
+  waiting thread stay until an answer arrives; a wait timeout or keep-alive
+  writes would be needed and are not part of this release.
 - The HTTP transports decide `403`, `405` and `415` before reading the
   request body, and reject notifications, responses and errors whose
   `jsonrpc` is not `"2.0"` with `400` / `-32600` (requests already were).

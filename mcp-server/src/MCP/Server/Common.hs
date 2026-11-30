@@ -98,8 +98,12 @@ data ProcessResult a where
     * __HTTP__: the request is yielded as an SSE event; the server blocks
     (via 'MVar') until the client POSTs a matching response.  If the client
     answers with a JSON-RPC error instead, the continuation is not run and
-    the request ends with 'clientInputErrorInfo'.  If the stream is
-    abandoned (client disconnect, timeout), the pending entry is removed.
+    the request ends with 'clientInputErrorInfo'.  The pending entry is
+    removed when the answer arrives, when the stream ends, or when the
+    thread serving the stream receives an exception.  A client that
+    disconnects silently while the server waits is not detected under
+    Warp, so the entry and the waiting thread remain until an answer
+    arrives; there is no wait timeout.
     * __Stdio__: the request is written to stdout and the response is read
     synchronously from stdin (blocks until the client responds).
     -}

@@ -63,7 +63,7 @@ module MCP.Server.HTTP.Internal (
 ) where
 
 import Control.Concurrent.MVar
-import Control.Exception (finally, mask)
+import Control.Exception (finally, mask, uninterruptibleMask_)
 import Control.Monad (when)
 import Control.Monad.Except
 import Control.Monad.State.Lazy
@@ -185,8 +185,14 @@ data MCPEventStream
       server-to-client request) and returns the rest of the stream together
       with a release action.  The action runs with asynchronous exceptions
       masked, and the release action runs when the rest of the stream ends,
-      normally or by an exception (the client disconnected, the thread was
-      killed by a timeout).
+      normally or because the thread serving the stream received an
+      exception (for example a failed write, or the thread being killed).
+
+      Known limitation: under Warp, a client that silently disconnects while
+      the stream waits (neither reading nor writing) is not detected, so no
+      exception arrives and the release action does not run until the wait
+      ends.  Detecting that would need a wait timeout or keep-alive writes,
+      which this module does not provide.
       -}
       EventScoped (IO (MCPEventStream, IO ()))
 
@@ -473,8 +479,10 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
                     ResponseMessage $
                         JSONRPCResponse rPC_VERSION req_id (recurReplaceMeta $ toJSON response)
         -- The pending entry is registered when the stream reaches this point
-        -- and removed when the rest of the stream ends for any reason, so an
-        -- abandoned wait (client gone, thread killed) leaves nothing behind.
+        -- and removed when the client's answer arrives, when the rest of the
+        -- stream ends, or when the serving thread receives an exception. A
+        -- client that disconnects silently while we wait is not noticed (see
+        -- EventScoped), so its entry and thread stay until the wait ends.
         ProcessClientInput ci_mthd ci_params ci_cont ->
             return $ EventScoped $ do
                 mvar <- newEmptyMVar
@@ -488,8 +496,13 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
                             }
                         , pr_id
                         )
+                -- The release takes the state lock, which another request may
+                -- hold for a long tool call. modifyMVar_ is interruptible, so
+                -- a second asynchronous exception while waiting for the lock
+                -- would skip the release and leak the entry; run it
+                -- uninterruptibly so it always completes.
                 let release =
-                        modifyMVar_ state_var $ \cur_st ->
+                        uninterruptibleMask_ $ modifyMVar_ state_var $ \cur_st ->
                             return
                                 cur_st{mcp_pending_responses = IM.delete r_id (mcp_pending_responses cur_st)}
                     server_req_id = RequestId $ Aeson.Number $ fromIntegral r_id

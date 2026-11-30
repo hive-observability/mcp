@@ -173,9 +173,14 @@ requirement is about, so a `simpleHttpApp` deployment on `localhost` should
 set a validator restricted to localhost origins, for example:
 
 ```haskell
+-- http or https, localhost / 127.0.0.1 / [::1], any port or none
 localOnly :: Text -> Bool
-localOnly o = any (`T.isPrefixOf` o) ["http://localhost:", "http://127.0.0.1:"]
-  || o `elem` ["http://localhost", "http://127.0.0.1"]
+localOnly o = or
+  [ o == base || (base <> ":") `T.isPrefixOf` o
+  | scheme <- ["http://", "https://"]
+  , host <- ["localhost", "127.0.0.1", "[::1]"]
+  , let base = scheme <> host
+  ]
 ```
 
 A fully documented example server lives in
