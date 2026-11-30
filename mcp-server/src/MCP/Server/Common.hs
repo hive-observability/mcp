@@ -68,6 +68,10 @@ module MCP.Server.Common (
     requestHeaderValue,
     decodeHeaderValue,
     paramHeaderMismatch,
+    headerAnnotationProblems,
+    schemaHeaderAnnotationProblems,
+    sanitizeHeaderAnnotations,
+    quoteClientValue,
 
     -- * Type families
     MCPHandlerState,
@@ -293,7 +297,9 @@ In a modern request on HTTP, a tool whose input schema marks parameters
 with @x-mcp-header@ has its @Mcp-Param-*@ headers checked against the
 call's arguments first ('paramHeaderMismatch'); a mismatch is answered with
 @-32020@ ('hEADER_MISMATCH', HTTP @400@).  Tools without such parameters
-are not affected.
+are not affected.  Invalid annotations (see 'headerAnnotationProblems') are
+neither enforced nor published: the listed schema leaves them out, so a
+client does not reject the tool and the tool stays callable.
 
 The resulting @tools\/list@ handler lists the tools in the order given
 (a deterministic order, as revision @2026-07-28@ asks), all on one page; as
@@ -323,7 +329,7 @@ withToolHandlers ths ph =
             { name = tool_name
             , description = tool_description
             , title = tool_title
-            , inputSchema = tool_input
+            , inputSchema = sanitizeHeaderAnnotations tool_input
             , outputSchema = tool_output
             , annotations = tool_annotations
             , _meta = tool_meta
@@ -363,7 +369,7 @@ withToolHandlers ths ph =
                 case ctx of
                     -- Parameters marked with x-mcp-header (2026-07-28, HTTP)
                     Just RequestContext{request_era = ModernEra, request_http_headers = Just hdrs}
-                        | Just why <- paramHeaderMismatch (tool_input th) args hdrs ->
+                        | Just why <- paramHeaderMismatch (sanitizeHeaderAnnotations (tool_input th)) args hdrs ->
                             return $ ProcessRPCError hEADER_MISMATCH ("Header mismatch: " <> why)
                     _ -> checked th args
 
@@ -820,9 +826,10 @@ transport requires of a server that declares such parameters.  'Nothing'
 when they match; otherwise what is wrong (answered with @-32020@).
 
 * The annotated parameters are the properties, reachable from the schema
-  root through @properties@ keys only, whose schema has a string
-  @x-mcp-header@ member; its value names the header
-  @Mcp-Param-{value}@ (compared case-insensitively).
+  root through @properties@ keys only, whose schema has a valid
+  @x-mcp-header@ member (see 'headerAnnotationProblems'; invalid ones are
+  ignored); its value names the header @Mcp-Param-{value}@ (compared
+  case-insensitively).
 * When the argument at that path is present and not @null@, the header
   must be present; when it is absent or @null@, the header must be absent
   too (a header without a body value cannot match it).
@@ -840,25 +847,11 @@ it with the request's headers (from 'getRequestContext').  Headers of
 parameters the schema does not annotate are ignored.
 -}
 paramHeaderMismatch :: InputSchema -> Maybe (Map Text Value) -> RequestHeaders -> Maybe Text
-paramHeaderMismatch InputSchema{properties = props} args hdrs =
-    firstJust (map check (annotated [] (maybe KM.empty toObject props)))
+paramHeaderMismatch schema args hdrs =
+    firstJust (map check (fst (headerAnnotations schema)))
   where
     toObject :: Map Text Value -> Aeson.Object
     toObject m = KM.fromList [(Key.fromText k, v) | (k, v) <- Map.toList m]
-
-    annotated :: [Text] -> Aeson.Object -> [(Text, [Text])]
-    annotated path obj =
-        concat
-            [ here ++ nested
-            | (k, Aeson.Object prop) <- KM.toList obj
-            , let p = path ++ [Key.toText k]
-                  here = case KM.lookup "x-mcp-header" prop of
-                    Just (Aeson.String h) -> [(h, p)]
-                    _ -> []
-                  nested = case KM.lookup "properties" prop of
-                    Just (Aeson.Object sub) -> annotated p sub
-                    _ -> []
-            ]
 
     argsObject = Aeson.Object (maybe KM.empty toObject args)
 
@@ -880,7 +873,8 @@ paramHeaderMismatch InputSchema{properties = props} args hdrs =
                     Just (header_name <> " header is present but the argument it mirrors is not")
                 (Right (Just hv), Just bv)
                     | matches hv bv -> Nothing
-                    | otherwise -> Just (header_name <> " header value '" <> hv <> "' does not match the argument")
+                    | otherwise ->
+                        Just (header_name <> " header value '" <> quoteClientValue hv <> "' does not match the argument")
 
     matches hv = \case
         Aeson.String t -> hv == t
@@ -891,6 +885,183 @@ paramHeaderMismatch InputSchema{properties = props} args hdrs =
         _ -> False
 
     firstJust = foldr (\x acc -> maybe acc Just x) Nothing
+
+{- | A value a client sent, shortened for an error message: at most 64
+characters, followed by an ellipsis when cut, so that a long header or body
+value is not echoed back in full.
+-}
+quoteClientValue :: Text -> Text
+quoteClientValue t
+    | T.length t <= 64 = t
+    | otherwise = T.take 64 t <> "\8230"
+
+{- | The @x-mcp-header@ annotations of a tool's input schema: the valid ones
+(header name and the property path, through @properties@ keys only) and a
+description of each invalid one.  An annotation is valid when it
+
+* is a string that is an HTTP field-name token (@1*tchar@, RFC 9110),
+  which excludes empty values, spaces and control characters;
+* is on a property whose schema has @type@ @integer@, @string@ or
+  @boolean@ (@number@, arrays, objects and properties without a @type@ are
+  not allowed);
+* is reachable from the root through @properties@ keys only (not under
+  @items@, a composition or conditional keyword, @$defs@, ...);
+* differs from every other annotation of the schema in more than letter
+  case (all annotations of a group that differs only in case are invalid).
+-}
+headerAnnotations :: InputSchema -> ([(Text, [Text])], [Text])
+headerAnnotations InputSchema{properties = props} =
+    (valid, problems)
+  where
+    root = maybe [] Map.toList props
+    reachable = concat [fromProperty [k] v | (k, v) <- root]
+    unreachable = concat [inSubschemas [k] v | (k, v) <- root]
+
+    fromProperty :: [Text] -> Value -> [(Value, [Text], Maybe Text)]
+    fromProperty path (Aeson.Object o) =
+        [ (h, path, typeOf o) | Just h <- [KM.lookup "x-mcp-header" o]]
+            ++ case KM.lookup "properties" o of
+                Just (Aeson.Object sub) -> concat [fromProperty (path ++ [Key.toText k]) v | (k, v) <- KM.toList sub]
+                _ -> []
+    fromProperty _ _ = []
+
+    typeOf o = case KM.lookup "type" o of
+        Just (Aeson.String t) -> Just t
+        _ -> Nothing
+
+    -- Annotations below a property's other subschemas: never reachable.
+    inSubschemas :: [Text] -> Value -> [[Text]]
+    inSubschemas path (Aeson.Object o) =
+        concat
+            [ case KM.lookup "properties" o of
+                Just (Aeson.Object sub) -> concat [inSubschemas (path ++ [Key.toText k]) v | (k, v) <- KM.toList sub]
+                _ -> []
+            , concat [anywhere (path ++ [Key.toText k]) v | (k, v) <- KM.toList o, Key.toText k `elem` subschemaKeys]
+            ]
+    inSubschemas _ _ = []
+
+    anywhere :: [Text] -> Value -> [[Text]]
+    anywhere path = \case
+        Aeson.Object o ->
+            [path | KM.member "x-mcp-header" o]
+                ++ concat [anywhere (path ++ [Key.toText k]) v | (k, v) <- KM.toList o, Key.toText k /= "x-mcp-header"]
+        Aeson.Array a -> concat [anywhere path v | v <- foldr (:) [] a]
+        _ -> []
+
+    named = [(h, path, ty) | (Aeson.String h, path, ty) <- reachable]
+    notString = [path | (v, path, _) <- reachable, not (isString v)]
+    isString = \case
+        Aeson.String _ -> True
+        _ -> False
+    folded h = T.toLower h
+    duplicated h = length [() | (h', _, _) <- named, folded h' == folded h] > 1
+
+    problemOf (h, path, ty)
+        | T.null h || not (T.all tchar h) =
+            Just ("x-mcp-header '" <> quoteClientValue h <> "' of " <> showPath path <> " is not an HTTP field-name token")
+        | ty `notElem` map Just ["integer", "string", "boolean"] =
+            Just
+                ( "x-mcp-header '" <> h <> "' of " <> showPath path <> " is on a parameter of type "
+                    <> maybe "(none)" id' ty
+                    <> "; only integer, string and boolean are allowed"
+                )
+        | duplicated h =
+            Just ("x-mcp-header '" <> h <> "' of " <> showPath path <> " differs from another annotation only in case")
+        | otherwise = Nothing
+    id' t = t
+
+    valid = [(h, path) | a@(h, path, _) <- named, problemOf a == Nothing]
+    problems =
+        [p | Just p <- map problemOf named]
+            ++ [showPath path <> " has an x-mcp-header that is not a string" | path <- notString]
+            ++ [ "x-mcp-header at " <> showPath path <> " is not reachable from the root through properties alone"
+               | path <- unreachable
+               ]
+
+    showPath = T.intercalate "."
+    tchar c = isAsciiAlphaNum c || c `elem` ("!#$%&'*+-.^_`|~" :: String)
+    isAsciiAlphaNum c = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+
+-- | The keywords whose values are subschemas (other than @properties@).
+subschemaKeys :: [Text]
+subschemaKeys =
+    [ "items"
+    , "prefixItems"
+    , "additionalItems"
+    , "unevaluatedItems"
+    , "contains"
+    , "additionalProperties"
+    , "unevaluatedProperties"
+    , "patternProperties"
+    , "propertyNames"
+    , "dependentSchemas"
+    , "allOf"
+    , "anyOf"
+    , "oneOf"
+    , "not"
+    , "if"
+    , "then"
+    , "else"
+    , "$defs"
+    , "definitions"
+    ]
+
+{- | The problems of the @x-mcp-header@ annotations in a tool's input schema
+(see 'headerAnnotationProblems'); empty when all are valid.
+-}
+schemaHeaderAnnotationProblems :: InputSchema -> [Text]
+schemaHeaderAnnotationProblems = snd . headerAnnotations
+
+{- | The problems of the @x-mcp-header@ annotations of a tool list, each
+prefixed with the tool's name; empty when every annotation is valid.  An
+application can assert that it is empty (e.g. in a test) for the tools it
+publishes.  An annotation is invalid when its value is not an HTTP
+field-name token, when it is on a parameter whose type is not @integer@,
+@string@ or @boolean@, when it is not reachable from the schema root
+through @properties@ keys alone, or when it differs from another
+annotation of the same schema only in letter case.
+
+A client must reject a tool with an invalid annotation, so
+'withToolHandlers' publishes the tool without its invalid annotations
+('sanitizeHeaderAnnotations') and checks headers only for the valid ones;
+the tool stays callable.
+-}
+headerAnnotationProblems :: [Tool] -> [Text]
+headerAnnotationProblems tools =
+    [ t_name <> ": " <> p
+    | Tool{name = t_name, inputSchema = schema} <- tools
+    , p <- schemaHeaderAnnotationProblems schema
+    ]
+
+{- | The input schema without its invalid @x-mcp-header@ annotations (see
+'headerAnnotationProblems'); valid annotations and everything else are
+kept.
+-}
+sanitizeHeaderAnnotations :: InputSchema -> InputSchema
+sanitizeHeaderAnnotations schema@InputSchema{properties = props}
+    | null (schemaHeaderAnnotationProblems schema) = schema
+    | otherwise = schema{properties = Map.mapWithKey (\k v -> property [k] v) <$> props}
+  where
+    keep = fst (headerAnnotations schema)
+    property :: [Text] -> Value -> Value
+    property path (Aeson.Object o) =
+        let without_invalid
+                | any (\(_, p) -> p == path) keep = o
+                | otherwise = KM.delete "x-mcp-header" o
+         in Aeson.Object $
+                KM.mapWithKey
+                    ( \k v -> case Key.toText k of
+                        "properties" | Aeson.Object sub <- v -> Aeson.Object (KM.mapWithKey (\k' v' -> property (path ++ [Key.toText k']) v') sub)
+                        kt | kt `elem` subschemaKeys -> stripAll v
+                        _ -> v
+                    )
+                    without_invalid
+    property _ v = v
+    -- Below subschema keywords no annotation is reachable: remove them all.
+    stripAll = \case
+        Aeson.Object o -> Aeson.Object (KM.map stripAll (KM.delete "x-mcp-header" o))
+        Aeson.Array a -> Aeson.Array (fmap stripAll a)
+        v -> v
 
 {- | Type family used to configure the handler state threaded through 'MCPServerT'.
 Users must provide a type instance before using the MCP server, e.g.

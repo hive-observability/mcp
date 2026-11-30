@@ -148,6 +148,23 @@ modernTools =
                     , _meta = Just (Metadata (Map.fromList [("com.example/trace", "abc")]))
                     }
 
+-- | The Tool a handler publishes (before sanitizing).
+toolOf :: ToolHandler -> Tool
+toolOf ToolHandler{..} =
+    Tool
+        { name = tool_name
+        , title = tool_title
+        , description = tool_description
+        , inputSchema = tool_input
+        , outputSchema = tool_output
+        , annotations = tool_annotations
+        , _meta = tool_meta
+        }
+
+-- | 'regionSchema' without the unreachable annotation.
+regionValid :: InputSchema
+regionValid = sanitizeHeaderAnnotations regionSchema
+
 -- | Parameters marked with x-mcp-header, one of them nested, one unreachable.
 regionSchema :: InputSchema
 regionSchema =
@@ -175,6 +192,48 @@ regionSchema =
                 ]
         )
         (Just ["region"])
+
+-- | 'regionSchema' as published: the unreachable annotation under @items@ removed.
+regionSchemaPublished :: Value
+regionSchemaPublished = case toJSON regionSchema of
+    Aeson.Object o
+        | Just (Aeson.Object ps) <- KM.lookup "properties" o ->
+            Aeson.Object $
+                KM.insert
+                    "properties"
+                    ( Aeson.Object $
+                        KM.insert
+                            "list"
+                            (object ["type" .= ("array" :: Text), "items" .= object ["type" .= ("string" :: Text)]])
+                            ps
+                    )
+                    o
+    v -> v
+
+-- | A tool with one valid and several invalid x-mcp-header annotations.
+badHeaderTool :: ToolHandler
+badHeaderTool =
+    toolHandler "bad-header-tool" (Just "Invalid annotations") schema $ \_ ->
+        pure (ProcessSuccess (toolTextResult ["called"]))
+  where
+    prop ty h = object ["type" .= (ty :: Text), "x-mcp-header" .= (h :: Text)]
+    schema =
+        InputSchema
+            "object"
+            ( Just $
+                Map.fromList
+                    [ ("spaced", prop "string" "Bad Name")
+                    , ("empty", prop "string" "")
+                    , ("num", prop "number" "Num")
+                    , ("arr", prop "array" "Arr")
+                    , ("obj", prop "object" "Obj")
+                    , ("d1", prop "string" "Dup")
+                    , ("d2", prop "string" "dup")
+                    , ("deep", object ["type" .= ("array" :: Text), "items" .= prop "string" "Item"])
+                    , ("ok", prop "string" "Ok")
+                    ]
+            )
+            Nothing
 
 -- | The request context as JSON, for the context tool.
 contextMap :: Maybe RequestContext -> Map.Map Text Value
@@ -515,7 +574,7 @@ httpSpec t = describe (transport_name t) $ around (withModern t) $ do
                            , object
                                 [ "name" .= ("region-tool" :: Text)
                                 , "description" .= ("Mirrors parameters into headers" :: Text)
-                                , "inputSchema" .= regionSchema
+                                , "inputSchema" .= regionSchemaPublished
                                 ]
                            , tool "stale-data-tool" "Sets error data, then fails differently" []
                            ]
@@ -702,6 +761,44 @@ httpSpec t = describe (transport_name t) $ around (withModern t) $ do
             let legacy_hdrs = [("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream"), ("Mcp-Param-Region", "nowhere")]
             resp <- postWith env legacy_hdrs (toJSON (createCallToolRequest 42 "region-tool" [("region", "us-west1")]))
             statusOf resp `shouldBe` 200
+
+    describe "invalid x-mcp-header annotations" $ do
+        it "lists every invalid annotation" $ \_ -> do
+            let problems = headerAnnotationProblems [toolOf badHeaderTool]
+            length problems `shouldBe` 8
+            forM_ ["'Bad Name'", "'' of", "type number", "type array", "type object", "'Dup'", "'dup'", "deep.items"] $ \needle ->
+                (needle, any (needle `T.isInfixOf`) problems) `shouldBe` (needle, True)
+            headerAnnotationProblems [toolOf (toolHandler "fine" Nothing regionValid (const (pure (ProcessSuccess (toolTextResult [])))))] `shouldBe` []
+        it "publishes only the valid annotations and enforces only those" $ \_ -> do
+            st <- newMVar $
+                initMCPServerState
+                    initializeTestState
+                    Nothing
+                    Nothing
+                    (ServerCapabilities Nothing Nothing Nothing (Just (ToolsCapability Nothing)) Nothing Nothing Nothing)
+                    (Implementation "bad" "1" Nothing)
+                    Nothing
+                    (withToolHandlers [badHeaderTool] defaultProcessHandlers)
+            (app, auth) <- transport_app simpleTransport st
+            calls <- newIORef 0
+            let env = Env app auth st calls
+            list <- expectResult =<< postModern env (modernReq 1 "tools/list" [])
+            let published = field "tools" list
+                annotations = case published of
+                    Just (Aeson.Array ts) -> [h | Aeson.Object tl <- foldr (:) [] ts, Just (Aeson.Object sch) <- [KM.lookup "inputSchema" tl], Just (Aeson.Object ps) <- [KM.lookup "properties" sch], (_, Aeson.Object p) <- KM.toList ps, Just h <- [KM.lookup "x-mcp-header" p]]
+                    _ -> []
+            annotations `shouldBe` ["Ok"]
+            let first_tool = published >>= \case
+                    Aeson.Array ts -> foldr (const . Just) Nothing ts
+                    _ -> Nothing
+            (first_tool >>= field "inputSchema" >>= field "properties" >>= field "deep" >>= field "items")
+                `shouldBe` Just (object ["type" .= ("string" :: Text)])
+            let args = ["spaced" .= ("a" :: Text), "num" .= (1 :: Int), "d1" .= ("x" :: Text), "d2" .= ("y" :: Text), "ok" .= ("v" :: Text)]
+                call i = modernReq i "tools/call" ["name" .= ("bad-header-tool" :: Text), "arguments" .= object args]
+            res <- expectResult =<< postWith env (modernHeaders "tools/call" (Just "bad-header-tool") <> [("Mcp-Param-Ok", "v")]) (call 2)
+            field "isError" res `shouldBe` Just (Aeson.Bool False)
+            resp <- postWith env (modernHeaders "tools/call" (Just "bad-header-tool")) (call 3)
+            errorCodeOf 400 (num 3) resp `shouldReturn` hEADER_MISMATCH
 
     describe "repeated headers" $ do
         let call_req = modernReq 26 "tools/call" ["name" .= ("echo" :: Text), "arguments" .= object ["message" .= ("x" :: Text)]]
