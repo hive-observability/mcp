@@ -296,6 +296,11 @@ Creates a new server state with:
 * Implementation metadata
 * Optional instructions for clients
 * Custom process handlers
+
+Everything else starts empty; in particular 'mcp_origin_validator' is
+'Nothing' (no @Origin@ restriction).  Set further fields with a record
+update, e.g.
+@(initMCPServerState ...){mcp_origin_validator = Just (== \"https:\/\/app.example.com\")}@.
 -}
 initMCPServerState ::
     -- | Initial handler state
@@ -313,8 +318,23 @@ initMCPServerState ::
     -- | Handlers for MCP methods
     ProcessHandlers ->
     MCPServerState
-initMCPServerState init_state handler_init handler_finalize =
-    MCPServerState False init_state Nothing handler_init handler_finalize Nothing (Just Warning) IM.empty 0
+initMCPServerState init_state handler_init handler_finalize server_caps impl instructions handlers =
+    MCPServerState
+        { mcp_server_initialized = False
+        , mcp_handler_state = init_state
+        , mcp_current_user = Nothing
+        , mcp_handler_init = handler_init
+        , mcp_handler_finalize = handler_finalize
+        , mcp_client_capabilities = Nothing
+        , mcp_log_level = Just Warning
+        , mcp_pending_responses = IM.empty
+        , mcp_pending_responses_next = 0
+        , mcp_server_capabilities = server_caps
+        , mcp_implementation = impl
+        , mcp_instructions = instructions
+        , mcp_process_handlers = handlers
+        , mcp_origin_validator = Nothing
+        }
 
 {- | Read the authenticated user associated with the request currently being
 processed.
@@ -404,6 +424,20 @@ data MCPServerState = MCPServerState
     -- ^ Optional instructions for clients
     , mcp_process_handlers :: ProcessHandlers
     -- ^ Handlers for MCP methods
+    , mcp_origin_validator :: Maybe (Text -> Bool)
+    -- ^ Validates the @Origin@ header of requests to the HTTP transports,
+    -- which the MCP specification requires to prevent DNS rebinding
+    -- attacks on servers a browser can reach (e.g. on @localhost@).
+    --
+    -- * 'Nothing' (the default from 'initMCPServerState'): no restriction.
+    -- * @'Just' allowed@: a request whose @Origin@ header is present and is
+    --   not accepted by @allowed@ (or is not valid UTF-8) is answered with
+    --   @403 Forbidden@ before it is processed.  A request without an
+    --   @Origin@ header (non-browser clients) is always let through.
+    --
+    -- The value is compared as sent, e.g. @https:\/\/app.example.com@ or
+    -- @null@.  On the authenticated transport authentication is checked
+    -- first.  The stdio transport ignores this field.
     }
 
 {- | Normalize @_meta@ fields in JSON-RPC responses.

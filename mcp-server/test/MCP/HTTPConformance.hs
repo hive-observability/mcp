@@ -220,6 +220,7 @@ httpConformanceSpec = describe "Streamable HTTP conformance (2025-06-18)" $ do
     forM_ [authTransport, simpleTransport] transportSpec
     authOnlySpec
     lifecycleSpec
+    originSpec
 
 -- | Builds a fresh state and application for each test.
 withTransport :: Transport -> ((Application, [HTTP.Header], MVar MCPServerState) -> IO a) -> IO a
@@ -482,3 +483,51 @@ lifecycleSpec = describe "lifecycle on HTTP" $ do
                 -- A's initialize set the process-wide flag, which no request
                 -- depended on.
                 mcp_server_initialized <$> readMVar st `shouldReturn` True
+
+-- | The optional @Origin@ validator ('mcp_origin_validator').
+originSpec :: Spec
+originSpec = describe "Origin validation" $ do
+    forM_ [authTransport, simpleTransport] $ \t ->
+        describe (transport_name t) $ do
+            describe "without a validator" $ around (withTransport t) $
+                it "lets any Origin through" $ \(app, auth, _) -> do
+                    let hdrs = ("Origin", "https://evil.example") : auth
+                    resp <- postJSON app hdrs (toJSON createPingRequest)
+                    statusOf resp `shouldBe` 200
+
+            describe "with a validator" $ around (withOriginTransport t) $ do
+                it "processes a request from an accepted Origin" $ \(app, auth, _) -> do
+                    resp <- postJSON app (("Origin", "https://app.example") : auth) (toJSON createPingRequest)
+                    statusOf resp `shouldBe` 200
+
+                it "answers a request from a rejected Origin with 403 and does not process it" $
+                    \(app, auth, st) -> do
+                        let hdrs = ("Origin", "https://evil.example") : auth
+                        resp <- postJSON app hdrs (toJSON createInitializeRequest)
+                        statusOf resp `shouldBe` 403
+                        simpleBody resp `shouldBe` ""
+                        mcp_server_initialized <$> readMVar st `shouldReturn` False
+
+                it "rejects an Origin that is not UTF-8" $ \(app, auth, _) -> do
+                    resp <- postJSON app (("Origin", "\xff\xfe") : auth) (toJSON createPingRequest)
+                    statusOf resp `shouldBe` 403
+
+                it "lets a request without Origin through" $ \(app, auth, _) -> do
+                    resp <- postJSON app auth (toJSON createPingRequest)
+                    statusOf resp `shouldBe` 200
+
+                it "checks Origin before the method" $ \(app, auth, _) -> do
+                    resp <- send app HTTP.methodGet "/mcp" (("Origin", "https://evil.example") : auth) ""
+                    statusOf resp `shouldBe` 403
+
+    describe "authenticated HTTP transport with a validator" $
+        around (withOriginTransport authTransport) $
+            it "answers an unauthenticated request from a rejected Origin with 401" $ \(app, _, _) -> do
+                resp <- postJSON app [("Origin", "https://evil.example")] (toJSON createPingRequest)
+                statusOf resp `shouldBe` 401
+  where
+    withOriginTransport t k = do
+        st <- newState
+        modifyMVar_ st $ \s -> pure s{mcp_origin_validator = Just (== "https://app.example")}
+        (app, auth) <- transport_app t st
+        k (app, auth, st)

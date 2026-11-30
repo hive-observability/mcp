@@ -86,6 +86,7 @@ createStdioServerState =
         , mcp_implementation = Implementation "test-server-stdio" "1.0.0" Nothing
         , mcp_instructions = Nothing
         , mcp_process_handlers = processHandlers
+        , mcp_origin_validator = Nothing
         }
 
 {- | Bracket that creates pipes, starts the stdio server in a background

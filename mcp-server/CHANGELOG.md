@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Added
+- Optional `Origin` validation for the HTTP transports: the new field
+  `mcp_origin_validator :: Maybe (Text -> Bool)` of `MCPServerState`. When it
+  is `Just allowed`, a request whose `Origin` header is present and not
+  accepted by `allowed` (or not valid UTF-8) is answered with
+  `403 Forbidden` before it is processed; requests without `Origin` pass. On
+  the authenticated transport authentication is checked first. The default
+  (`initMCPServerState`) is `Nothing`, so existing deployments are not
+  restricted. The 2025-06-18 specification requires servers to validate
+  `Origin` against DNS rebinding; set it for any server a browser can reach.
+
 ### Changed
 - **Breaking**: the authentication scheme of the authenticated HTTP transport
   (`MCPAPI` / `mcpAPI`) is no longer hard-coded to JWT. `MCPAPI` now uses
@@ -101,6 +112,17 @@
   `handleMCPRequestCore`, or took the old route structure apart
   (`postHandler :<|> getHandler`), must use `mcpAPI`, `simpleHttpApp` or
   `MCP.Server.HTTP.Internal.mcpHTTPApplication` instead.
+- `MCPServerState` has a new field, `mcp_origin_validator`.
+  `initMCPServerState` keeps its arguments and sets it to `Nothing`; record
+  updates keep compiling. Code that builds `MCPServerState` with record
+  syntax must add `mcp_origin_validator = Nothing` (or a validator), and code
+  that applies the constructor positionally must pass one more argument. To
+  turn validation on:
+
+  ```haskell
+  state = (initMCPServerState ...)
+    { mcp_origin_validator = Just (`elem` ["https://app.example.com"]) }
+  ```
 - Clients that treated the `200` + `"ok"` reply to a notification as success
   must accept `202` (every Streamable HTTP client does).
 

@@ -499,6 +499,7 @@ createTestServerState = do
             , mcp_implementation = impl
             , mcp_instructions = Nothing
             , mcp_process_handlers = processHandlers
+            , mcp_origin_validator = Nothing
             }
 
 -- ** Application Setup

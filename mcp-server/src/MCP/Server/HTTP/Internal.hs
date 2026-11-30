@@ -35,6 +35,7 @@ The core implements the Streamable HTTP transport of MCP revision
   header that excludes @text\/event-stream@ on a request: @406@.
 * Any method but @POST@: @405@ with @Allow: POST@ (no standalone SSE stream
   is offered on @GET@).
+* An @Origin@ header rejected by 'mcp_origin_validator': @403@, no body.
 -}
 module MCP.Server.HTTP.Internal (
     -- * Raw request and response
@@ -69,7 +70,7 @@ import Data.Maybe (fromMaybe, isJust)
 import Data.Proxy (Proxy (..))
 import Data.Text (Text)
 import Data.Text qualified as T
-import Data.Text.Encoding (encodeUtf8)
+import Data.Text.Encoding (decodeUtf8', encodeUtf8)
 import MCP.Server.Common
 import Network.HTTP.Media ((//))
 import Network.HTTP.Media qualified as Media
@@ -84,6 +85,7 @@ import Network.HTTP.Types (
     status200,
     status202,
     status400,
+    status403,
     status404,
     status405,
     status406,
@@ -235,7 +237,8 @@ mcpHTTPResponseToWai MCPHTTPResponse{..} =
 {- | Transport-agnostic HTTP request handler: decides status, headers and
 body for one request to the MCP endpoint.
 
-Checks, in this order: method (@405@), @Content-Type@ (@415@), body (@400@), and for requests @Accept@
+Checks, in this order: @Origin@ ('mcp_origin_validator', @403@), method
+(@405@), @Content-Type@ (@415@), body (@400@), and for requests @Accept@
 (@406@).  A notification or response is answered with @202@; a response that
 matches a pending server-to-client request (see 'ProcessClientInput') wakes
 the stream waiting for it.  A request is processed with 'processMethod' and
@@ -253,7 +256,29 @@ handleMCPHTTPRequest ::
     Maybe MCPHandlerUser ->
     MCPHTTPRequest ->
     IO MCPHTTPResponse
-handleMCPHTTPRequest state_var mb_user MCPHTTPRequest{..}
+handleMCPHTTPRequest state_var mb_user req@MCPHTTPRequest{..} = do
+    validator <- mcp_origin_validator <$> readMVar state_var
+    if originAllowed validator mcp_http_headers
+        then handleAllowedRequest state_var mb_user req
+        else return (emptyResponse status403 [])
+
+{- | Whether an origin validator lets a request through: no validator, no
+@Origin@ header, or a UTF-8 @Origin@ value the validator accepts.
+-}
+originAllowed :: Maybe (Text -> Bool) -> RequestHeaders -> Bool
+originAllowed Nothing _ = True
+originAllowed (Just allowed) hdrs =
+    case lookup "Origin" hdrs of
+        Nothing -> True
+        Just raw -> either (const False) allowed (decodeUtf8' raw)
+
+-- | 'handleMCPHTTPRequest' once the @Origin@ check has passed.
+handleAllowedRequest ::
+    MVar MCPServerState ->
+    Maybe MCPHandlerUser ->
+    MCPHTTPRequest ->
+    IO MCPHTTPResponse
+handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
     | mcp_http_method /= methodPost = return methodNotAllowed
     | not jsonContentType = return (emptyResponse status415 [])
     | otherwise =
