@@ -14,11 +14,13 @@ Implements MCP protocol version **2025-06-18**. Re-exports the core protocol typ
 - **`MCP.Server`** — Re-exports everything below for convenience.
 - **`MCP.Server.Common`** — Transport-agnostic core: types, state management,
   request routing, `ProcessHandlers`, `ToolHandler` framework.
-- **`MCP.Server.HTTP`** — Servant-based HTTP transports with streaming SSE
-  responses at the `/mcp` endpoint.  Provides both an authenticated API
+- **`MCP.Server.HTTP`** — Servant-based Streamable HTTP transports at the
+  `/mcp` endpoint.  Provides both an authenticated API
   (`MCPAPI` / `mcpAPI`, scheme chosen via the `MCPAuth` type family, e.g.
   JWT) and a simple unauthenticated API (`SimpleHTTPAPI` / `simpleHttpApp`)
-  for local development or use behind a reverse proxy.
+  for local development or use behind a reverse proxy.  Both are a Servant
+  `Raw` endpoint over one request core (`MCP.Server.HTTP.Internal`) that
+  decides status, headers and content type of every response.
 - **`MCP.Server.Stdio`** — Stdio transport reading/writing JSON-RPC messages
   line-by-line, suitable for subprocess-based integrations.
 
@@ -114,6 +116,46 @@ Any other scheme with a `servant-auth-server` `IsAuth` instance (for example
 an opaque-token lookup) can be listed instead, with its settings in the
 context. The stdio transport and `simpleHttpApp` do not use `MCPAuth` and
 need no instance.
+
+## HTTP behaviour
+
+Both HTTP transports implement the Streamable HTTP transport of MCP
+`2025-06-18` at `/mcp`:
+
+| Request                                                    | Response                                                 |
+|------------------------------------------------------------|----------------------------------------------------------|
+| `POST` with a JSON-RPC request                             | `200`, `text/event-stream`, the answer as an SSE event   |
+| `POST` with a notification, a response or a client error   | `202 Accepted`, no body                                  |
+| `POST` with a body that is not JSON                        | `400`, JSON-RPC error `-32700`                           |
+| `POST` with JSON that is not one JSON-RPC message          | `400`, JSON-RPC error `-32600`                           |
+| `POST` with a `Content-Type` other than `application/json` | `415`                                                    |
+| `POST` with an `Accept` that excludes `text/event-stream`  | `406`                                                    |
+| `GET`, `DELETE`, any other method                          | `405`, `Allow: POST` (no standalone SSE stream)          |
+| an `Origin` that `mcp_origin_validator` rejects            | `403`                                                    |
+| (authenticated transport) failed authentication            | `401`, checked before everything else                    |
+
+A handler error (`ProcessServerError`, or `throwError` in `MCPServerT`) is
+sent as JSON-RPC error `-32603` on the response stream.
+
+The HTTP transports have no sessions, so they do not gate requests on
+`initialize`: every request is processed whether or not a client has sent
+`initialize`, and a server restart does not turn clients away. The stdio
+transport, where one process serves one client, answers requests before
+`initialize` with `-32002`.
+
+### Origin validation
+
+The MCP specification requires servers to validate the `Origin` header
+against DNS rebinding attacks. Validation is off by default; turn it on for
+any server a browser can reach (including one on `localhost`):
+
+```haskell
+state = (initMCPServerState ...)
+  { mcp_origin_validator = Just (`elem` ["https://app.example.com"]) }
+```
+
+A request whose `Origin` is present and not accepted is answered with `403`;
+requests without `Origin` (non-browser clients) pass.
 
 A fully documented example server lives in
 [`mcp-server/example/`](https://github.com/DPella/mcp/tree/main/mcp-server/example).
