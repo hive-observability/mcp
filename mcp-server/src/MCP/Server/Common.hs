@@ -44,6 +44,11 @@ module MCP.Server.Common (
     MCPServerState (..),
     initMCPServerState,
 
+    -- * Origin policy
+    OriginPolicy (..),
+    loopbackOrigin,
+    originAllowed,
+
     -- * Per-request authentication
     getCurrentUser,
 
@@ -77,6 +82,7 @@ module MCP.Server.Common (
     module MCP.Types,
 ) where
 
+import Control.Applicative ((<|>))
 import Control.Concurrent.MVar (MVar)
 import Data.Kind (Type)
 import Control.Monad.Except
@@ -417,12 +423,12 @@ Creates a new server state with:
 * Custom process handlers
 
 Everything else starts empty (no client capabilities, no request context);
-in particular 'mcp_origin_validator' is
-'Nothing' (no @Origin@ restriction), and the caching hints of revision
+in particular 'mcp_origin_policy' is 'OriginRejectAll' (a request that
+carries an @Origin@ header is refused), and the caching hints of revision
 @2026-07-28@ are @ttlMs: 0@ ('mcp_cache_ttl_ms') and @cacheScope:
 \"private\"@ ('mcp_cache_scope').  Set further fields with a record
 update, e.g.
-@(initMCPServerState ...){mcp_origin_validator = Just (== \"https:\/\/app.example.com\")}@
+@(initMCPServerState ...){mcp_origin_policy = OriginAllow loopbackOrigin}@
 or @(initMCPServerState ...){mcp_cache_ttl_ms = 300000}@.
 -}
 initMCPServerState ::
@@ -457,11 +463,74 @@ initMCPServerState init_state handler_init handler_finalize server_caps impl ins
         , mcp_implementation = impl
         , mcp_instructions = instructions
         , mcp_process_handlers = handlers
-        , mcp_origin_validator = Nothing
+        , mcp_origin_policy = OriginRejectAll
         , mcp_cache_ttl_ms = 0
         , mcp_cache_scope = CachePrivate
         , mcp_error_data = Nothing
         }
+
+{- | Which @Origin@ header values the HTTP transports accept.  Browsers send
+@Origin@ with every cross-origin request (and with @POST@ requests in
+general); other clients usually do not, and requests without the header
+are never affected by the policy.  A rejected request is answered with
+@403 Forbidden@ before its body is read.
+
+A comparison with the request's own @Host@ header is no defence against DNS
+rebinding (the browser sends the attacker's host name in both), so it is not
+offered.
+-}
+data OriginPolicy
+    = {- | Refuse every request that carries an @Origin@ header (the default
+      of 'initMCPServerState').  Right for servers that only non-browser
+      clients use.
+      -}
+      OriginRejectAll
+    | {- | Accept the origins the predicate accepts, compared as sent (e.g.
+      @https:\/\/app.example.com@ or @null@); an @Origin@ that is not valid
+      UTF-8 is refused.  For a server on this machine, 'loopbackOrigin'.
+      -}
+      OriginAllow (Text -> Bool)
+    | {- | Accept every origin: the behaviour before 'OriginPolicy' existed.
+      Defensible only when every request must carry credentials a browser
+      does not attach on its own (e.g. a bearer token in @Authorization@,
+      no cookies or other ambient credentials), so that a page from
+      another origin cannot make an authenticated request.
+      -}
+      OriginAllowAny
+
+{- | Whether an @Origin@ value names this machine: scheme @http@ or
+@https@, host @localhost@, @127.0.0.1@ or @[::1]@, any port or none, and
+nothing after it, e.g. @http:\/\/localhost:5173@.  Use it as
+@'OriginAllow' loopbackOrigin@ for a server that only serves browsers on
+the same machine.
+-}
+loopbackOrigin :: Text -> Bool
+loopbackOrigin origin =
+    case T.stripPrefix "http://" origin <|> T.stripPrefix "https://" origin of
+        Nothing -> False
+        Just host_port ->
+            let host
+                    | "[::1]" `T.isPrefixOf` host_port = "[::1]"
+                    | otherwise = T.takeWhile (/= ':') host_port
+                rest = T.drop (T.length host) host_port
+             in host `elem` ["localhost", "127.0.0.1", "[::1]"]
+                    && ( T.null rest
+                            || ( ":" `T.isPrefixOf` rest
+                                    && T.length rest > 1
+                                    && T.all (`elem` ['0' .. '9']) (T.drop 1 rest)
+                               )
+                       )
+
+{- | Whether a policy lets a request with these headers through: every
+@Origin@ header it carries (usually none or one) must be accepted.
+-}
+originAllowed :: OriginPolicy -> RequestHeaders -> Bool
+originAllowed policy hdrs = all allowed [v | (n, v) <- hdrs, n == "Origin"]
+  where
+    allowed raw = case policy of
+        OriginAllowAny -> True
+        OriginRejectAll -> False
+        OriginAllow ok -> either (const False) ok (decodeUtf8' raw)
 
 {- | Read the authenticated user associated with the request currently being
 processed.
@@ -868,20 +937,14 @@ data MCPServerState = MCPServerState
     -- ^ Optional instructions for clients
     , mcp_process_handlers :: ProcessHandlers
     -- ^ Handlers for MCP methods
-    , mcp_origin_validator :: Maybe (Text -> Bool)
-    -- ^ Validates the @Origin@ header of requests to the HTTP transports,
-    -- which the MCP specification requires to prevent DNS rebinding
-    -- attacks on servers a browser can reach (e.g. on @localhost@).
-    --
-    -- * 'Nothing' (the default from 'initMCPServerState'): no restriction.
-    -- * @'Just' allowed@: a request whose @Origin@ header is present and is
-    --   not accepted by @allowed@ (or is not valid UTF-8) is answered with
-    --   @403 Forbidden@ before it is processed.  A request without an
-    --   @Origin@ header (non-browser clients) is always let through.
-    --
-    -- The value is compared as sent, e.g. @https:\/\/app.example.com@ or
-    -- @null@.  On the authenticated transport authentication is checked
-    -- first.  The stdio transport ignores this field.
+    , mcp_origin_policy :: OriginPolicy
+    -- ^ Which browser origins the HTTP transports serve: the MCP
+    -- specification requires servers to validate the @Origin@ header of
+    -- every request against DNS rebinding attacks and to answer an invalid
+    -- one with @403 Forbidden@.  A request without an @Origin@ header
+    -- (non-browser clients) is never affected.  'initMCPServerState' sets
+    -- 'OriginRejectAll'.  On the authenticated transport authentication is
+    -- checked first.  The stdio transport ignores this field.
     , mcp_cache_ttl_ms :: Int
     -- ^ The @ttlMs@ caching hint (milliseconds, @>= 0@) the server adds to
     -- the results revision @2026-07-28@ calls cacheable: @server\/discover@,

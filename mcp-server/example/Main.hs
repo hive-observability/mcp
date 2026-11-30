@@ -77,7 +77,6 @@ This single-file example covers every major capability of the library:
 module Main where
 
 import Conformance
-import Control.Applicative ((<|>))
 import Control.Concurrent.MVar (newMVar)
 import Control.Monad.IO.Class (liftIO)
 import Data.Aeson (Value, object, toJSON, (.=))
@@ -573,20 +572,6 @@ withServerSettings st =
         , mcp_cache_scope = CachePrivate
         }
 
--- | Whether an @Origin@ header names this machine: @http(s):\/\/localhost@,
--- @127.0.0.1@ or @[::1]@, with any port.  Browsers send @Origin@; a server on
--- localhost without authentication must reject other origins against DNS
--- rebinding attacks.
-localOrigin :: Text -> Bool
-localOrigin origin =
-    case T.stripPrefix "http://" origin <|> T.stripPrefix "https://" origin of
-        Nothing -> False
-        Just host_port ->
-            let host = if "[::1]" `T.isPrefixOf` host_port then "[::1]" else T.takeWhile (/= ':') host_port
-                rest = T.drop (T.length host) host_port
-             in host `elem` ["localhost", "127.0.0.1", "[::1]"]
-                    && (T.null rest || (":" `T.isPrefixOf` rest && T.all (`elem` ['0' .. '9']) (T.drop 1 rest)))
-
 -- | Run in stdio transport mode.
 --
 -- Reads JSON-RPC messages from stdin and writes responses to stdout.
@@ -641,7 +626,7 @@ mainSimpleHTTP conformance = do
             )
                 { -- No authentication: only accept browser requests from
                   -- this machine (requests without Origin pass).
-                  mcp_origin_validator = Just localOrigin
+                  mcp_origin_policy = OriginAllow loopbackOrigin
                 }
     state_var <- newMVar initial_state
 
@@ -671,11 +656,13 @@ mainHTTP conformance = do
 
     -- Create the initial server state.  initMCPServerState sets sensible
     -- defaults: not yet initialized, log level Warning, empty pending responses,
-    -- no Origin restriction (set mcp_origin_validator for a server a browser
-    -- can reach).
-    -- We override the log level to Debug so all requests/responses are logged.
+    -- and every request that carries an Origin header (a browser) refused.
+    -- We override the log level to Debug so all requests/responses are logged,
+    -- and accept browser pages served from this machine.  Bearer tokens are
+    -- not sent by a browser on its own, so OriginAllowAny would also be
+    -- defensible here; the narrower policy costs nothing.
     let initial_state =
-            withServerSettings $
+            ( withServerSettings $
                 initMCPServerState
                     (ExampleState Nothing) -- initial handler state
                     (Just handleInit) -- lifecycle: on a legacy initialize
@@ -684,6 +671,9 @@ mainHTTP conformance = do
                     impl -- server name + version
                     server_instructions -- instructions for clients
                     (exampleHandlers conformance) -- all our handlers
+            )
+                { mcp_origin_policy = OriginAllow loopbackOrigin
+                }
     state_var <- newMVar initial_state
 
     -- Generate a fresh JWK key for signing tokens.

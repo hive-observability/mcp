@@ -32,7 +32,8 @@ session-based revision @2025-06-18@ (the 'LegacyEra').
 
 For every message:
 
-* An @Origin@ header rejected by 'mcp_origin_validator': @403@, no body.
+* An @Origin@ header the 'mcp_origin_policy' does not accept (by default
+  every @Origin@ is refused): @403@, no body.
 * Any method but @POST@: @405@ with @Allow: POST@ (no standalone SSE stream
   is offered on @GET@, and there are no sessions to @DELETE@).
 * A @Content-Type@ other than @application\/json@: @415@.
@@ -340,7 +341,7 @@ mcpHTTPResponseToWai MCPHTTPResponse{..} =
 {- | Transport-agnostic HTTP request handler: decides status, headers and
 body for one request to the MCP endpoint.
 
-Checks, in this order: @Origin@ ('mcp_origin_validator', @403@), method
+Checks, in this order: @Origin@ ('mcp_origin_policy', @403@), method
 (@405@), @Content-Type@ (@415@), body (@400@); then the checks of the
 request's era (see the module documentation).  The body is read only after
 the first three checks have passed.  A notification is answered with @202@.
@@ -367,20 +368,10 @@ handleMCPHTTPRequest ::
     MCPHTTPRequest ->
     IO MCPHTTPResponse
 handleMCPHTTPRequest state_var mb_user req@MCPHTTPRequest{..} = do
-    validator <- mcp_origin_validator <$> readMVar state_var
-    if originAllowed validator mcp_http_headers
+    policy <- mcp_origin_policy <$> readMVar state_var
+    if originAllowed policy mcp_http_headers
         then handleAllowedRequest state_var mb_user req
         else return (emptyResponse status403 [])
-
-{- | Whether an origin validator lets a request through: no validator, no
-@Origin@ header, or a UTF-8 @Origin@ value the validator accepts.
--}
-originAllowed :: Maybe (Text -> Bool) -> RequestHeaders -> Bool
-originAllowed Nothing _ = True
-originAllowed (Just allowed) hdrs =
-    case lookup "Origin" hdrs of
-        Nothing -> True
-        Just raw -> either (const False) allowed (decodeUtf8' raw)
 
 -- | 'handleMCPHTTPRequest' once the @Origin@ check has passed.
 handleAllowedRequest ::

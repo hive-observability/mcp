@@ -28,6 +28,7 @@ import Data.Text (Text)
 import MCP.Protocol
 import MCP.Server (
     MCPServerState (..),
+    OriginPolicy (..),
     ProcessHandlers (..),
     ProcessResult (..),
     clientInputErrorInfo,
@@ -93,7 +94,7 @@ createStdioServerState =
         , mcp_implementation = Implementation "test-server-stdio" "1.0.0" Nothing
         , mcp_instructions = Nothing
         , mcp_process_handlers = processHandlers
-        , mcp_origin_validator = Nothing
+        , mcp_origin_policy = OriginRejectAll
         , mcp_cache_ttl_ms = 0
         , mcp_cache_scope = CachePrivate
         , mcp_error_data = Nothing
