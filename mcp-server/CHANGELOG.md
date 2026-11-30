@@ -30,10 +30,11 @@
   stdio transport the version and capabilities of `initialize`. Also new:
   `redactCredentialHeaders` (the `Show` instance of `RequestContext` uses it,
   as the headers include credentials such as `Authorization`; the field
-  itself is unfiltered, and the redaction is best-effort by header name), `legacyRequestContext`, `withRequestContext` (for
-  applications that call `processMethod` directly; it restores the previous
-  context on exit, so it nests), `MCP.Server.HTTP.Internal.httpRequestContext`
-  and the `MCPServerState` field `mcp_request_context`. The stdio transport
+  itself is unfiltered, and the redaction is best-effort by header name),
+  `legacyRequestContext`, `withRequestContext` (for applications that call
+  `processMethod` directly; it restores the previous context on exit, so it
+  nests), `MCP.Server.HTTP.Internal.httpRequestContext` and the
+  `MCPServerState` field `mcp_request_context`. The stdio transport
   keeps what `initialize` established in its own loop, not in
   `MCPServerState`.
 - `mcp` depends on `case-insensitive` directly (it already did through

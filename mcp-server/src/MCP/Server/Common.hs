@@ -527,7 +527,16 @@ redactCredentialHeaders = map redact
     isCredential n =
         any (`BS.isInfixOf` n) credentialWords || "-key" `BS.isSuffixOf` n
     credentialWords =
-        ["auth", "token", "secret", "session", "cookie", "password", "credential", "apikey", "api-key"]
+        [ "auth"
+        , "token"
+        , "secret"
+        , "session"
+        , "cookie"
+        , "password"
+        , "credential"
+        , "apikey"
+        , "api-key"
+        ]
 
 {- | A 'LegacyEra' context in which nothing is known.  The transports start
 from it; applications that call 'processMethod' directly (for example in
