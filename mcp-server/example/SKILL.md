@@ -218,7 +218,7 @@ npx @modelcontextprotocol/conformance@alpha server --url http://localhost:8080/m
 
 `--conformance` adds the tools, resources and prompts the suite calls by name.
 Scenarios for features the library does not have yet (multi round-trip
-requests, progress notifications, `x-mcp-header`, JSON Schema 2020-12
+requests, progress notifications, JSON Schema 2020-12
 keywords in tool schemas) fail.
 
 ## Available Features
@@ -230,7 +230,7 @@ keywords in tool schemas) fail.
 | Resource Templates   | `resources/templates/list`                   |
 | Prompts              | `prompts/list`, `prompts/get`               |
 | Completions          | `completion/complete`                        |
-| Logging              | `logging/setLevel`                           |
+| Logging              | `logging/setLevel` (legacy; answered with `{}`, no log notifications are sent) |
 | Lifecycle            | `initialize`, `notifications/initialized`    |
 | Health               | `ping`                                       |
 

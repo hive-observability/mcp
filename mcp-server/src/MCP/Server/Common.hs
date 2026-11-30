@@ -1026,14 +1026,6 @@ Results of modern-era requests are not flattened: they carry @_meta@ as
 @_meta@ (see "MCP.Server.Modern").
 -}
 
-{- | A JSON-RPC result must be an object: the transports send a legacy
-handler's @null@ result as @{}@ (some clients, e.g. those built on the
-TypeScript SDK, drop a response whose result is @null@).  Every other
-value is kept.
--}
-legacyResultValue :: Aeson.Value -> Aeson.Value
-legacyResultValue Aeson.Null = object []
-legacyResultValue v = recurReplaceMeta v
 recurReplaceMeta :: Aeson.Value -> Aeson.Value
 recurReplaceMeta (Aeson.Array arr) =
     Aeson.Array $ fmap recurReplaceMeta arr
@@ -1041,6 +1033,15 @@ recurReplaceMeta o@(Aeson.Object _)
     | Aeson.Object obj' <- replaceMeta o =
         Aeson.Object $ fmap recurReplaceMeta obj'
 recurReplaceMeta v = v
+
+{- | A JSON-RPC result must be an object: the transports send a legacy
+handler's @null@ result as @{}@ (some clients, e.g. those built on the
+TypeScript SDK, drop a response whose result is @null@).  Every other
+value goes through 'recurReplaceMeta', as legacy results always have.
+-}
+legacyResultValue :: Aeson.Value -> Aeson.Value
+legacyResultValue Aeson.Null = object []
+legacyResultValue v = recurReplaceMeta v
 
 -- | Replace @_meta@ at the top level of an object
 replaceMeta :: Aeson.Value -> Aeson.Value

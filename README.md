@@ -23,11 +23,15 @@ This repository provides a type-safe implementation of the Model Context Protoco
   requests, JSON responses with header validation to `2026-07-28` requests, `202` for
   notifications, `405` for `GET`, optional `Origin` validation); see
   `mcp-server/README.md`
-- **Pluggable Authentication**: `servant-auth-server` schemes chosen via the `MCPAuth` type family (e.g. JWT)
+- **Pluggable Authentication**: `servant-auth-server` schemes chosen via the `MCPAuth` type family (e.g. JWT);
+  see `mcp-server/README.md` for what the application must add itself (protected-resource
+  metadata, `WWW-Authenticate`, audience and scope checks)
+- **Origin Validation by Default**: requests from browsers (with an `Origin` header) are refused
+  unless `mcp_origin_policy` allows them, e.g. `OriginAllow loopbackOrigin`
 - **Extensible Server Interface**: Configurable handler framework for implementing custom MCP servers,
   with a catch-all handler for the methods of MCP extensions, a per-request context
   (protocol era and version, client capabilities, log level, HTTP headers), an `extensions`
-  map on capabilities, and configurable caching hints
+  map on capabilities, and caching hints configurable per method
 - **Tool Framework**: Helper functions for defining tools with input validation and structured results
 
 ## Architecture
@@ -132,7 +136,7 @@ mkServerState = do
         { logging      = Nothing
         , prompts      = Nothing
         , resources    = Nothing
-        , tools        = Just (ToolsCapability { listChanged = Just True })
+        , tools        = Just (ToolsCapability { listChanged = Nothing })
         , completions  = Nothing
         , experimental = Nothing
         , extensions   = Nothing
@@ -190,7 +194,8 @@ need no instance.
 A fully documented example server lives in `mcp-server/example/`. It demonstrates
 every major feature: tools, resources, resource templates, prompts, completions,
 logging, lifecycle hooks, JWT authentication, an extension served by the catch-all
-handler, and caching hints. It serves both protocol revisions; with
+handler, caching hints and a localhost-only Origin policy. It serves both
+protocol revisions; with
 `--simple-http --conformance` it also serves the fixtures of the official MCP
 conformance suite (`npx @modelcontextprotocol/conformance server --url ...`).
 

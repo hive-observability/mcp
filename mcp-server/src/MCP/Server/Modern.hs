@@ -397,13 +397,6 @@ discoverResult st =
             , _meta = Nothing
             }
 
-{- | The first message of a @subscriptions\/listen@ stream: a
-@notifications\/subscriptions\/acknowledged@ notification for the request
-with the given id, tagged with it in
-@_meta[\"io.modelcontextprotocol\/subscriptionId\"]@, whose
-@notifications@ filter is empty: the library delivers no change
-notifications, so it agrees to none of the types a client asks for.
--}
 {- | The message that ends a @subscriptions\/listen@ subscription on the
 server's initiative (graceful closure): the JSON-RPC response to the
 listen request, a complete result whose @_meta@ carries the
@@ -417,6 +410,13 @@ subscriptionClosure st req_id@(RequestId sub_id) =
             modernResultValue st "subscriptions/listen" $
                 object ["_meta" .= object [Key.fromText mETA_SUBSCRIPTION_ID .= sub_id]]
 
+{- | The first message of a @subscriptions\/listen@ stream: a
+@notifications\/subscriptions\/acknowledged@ notification for the request
+with the given id, tagged with it in
+@_meta[\"io.modelcontextprotocol\/subscriptionId\"]@, whose
+@notifications@ filter is empty: the library delivers no change
+notifications, so it agrees to none of the types a client asks for.
+-}
 subscriptionAcknowledgement :: RequestId -> JSONRPCMessage
 subscriptionAcknowledgement (RequestId sub_id) =
     NotificationMessage $

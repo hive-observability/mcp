@@ -75,7 +75,7 @@ mkServerState = do
         { logging      = Nothing
         , prompts      = Nothing
         , resources    = Nothing
-        , tools        = Just (ToolsCapability { listChanged = Just True })
+        , tools        = Just (ToolsCapability { listChanged = Nothing })
         , completions  = Nothing
         , experimental = Nothing
         , extensions   = Nothing
@@ -144,68 +144,95 @@ revisions can use one server at the same time:
   `MCP-Protocol-Version` header names `2026-07-28` (such a request without
   `_meta` is told it is malformed instead of being served as legacy).
 - Every other request is **legacy** and is served exactly as before: same
-  routing, same bytes on the wire. `initialize` is answered with
-  `2025-06-18`. On HTTP, an `MCP-Protocol-Version` header that names none of
-  `2025-03-26`, `2025-06-18` and `2025-11-25` is answered with `400`; without
-  the header nothing changes.
+  routing, same bytes on the wire (except that a `null` result, such as the
+  former answer to `logging/setLevel`, is now sent as `{}`). `initialize` is
+  answered with `2025-06-18`. On HTTP, an `MCP-Protocol-Version` header must
+  name `2025-06-18` or `2025-03-26` (tolerated, because the `2025-06-18`
+  transport tells servers to assume it when the header is absent); anything
+  else, `2025-11-25` included, is answered with `400`. Without the header
+  nothing changes.
 
 What a modern client sees:
 
 - **Statelessness.** Every request is served from its own `_meta`
   (`protocolVersion` and `clientCapabilities` are required, `logLevel` is
-  optional). The initialization flag, the client capabilities, protocol
-  version and log level stored by a legacy client's `initialize` /
-  `logging/setLevel` are neither read nor changed, and the
-  `mcp_handler_init` hook does not run (`mcp_handler_finalize` still runs
-  after every request). `getRequestContext` reports `ModernEra` and the
-  request's own `_meta`.
-- **`server/discover`** answers with `supportedVersions` (`["2026-07-28"]`:
-  the versions a request may name in `_meta`; `2025-06-18` is negotiated with
-  `initialize` and is not listed), the server capabilities (with
-  `extensions`), the instructions and the caching hints.
+  optional). The initialization flag and the client capabilities stored by
+  a legacy client's `initialize` are neither read nor changed, nor is the
+  log level of `logging/setLevel` (the server's own debug output on stdout
+  still follows it, for both eras), and the `mcp_handler_init` hook does
+  not run. `mcp_handler_finalize` runs after every request that reached the
+  handlers (not after one rejected during validation). `getRequestContext`
+  reports `ModernEra` and the request's own `_meta`.
+- **`server/discover`** answers with `supportedVersions`
+  (`["2026-07-28", "2025-06-18"]`: the stateless revision, which requests
+  name in `_meta`, then the one `initialize` negotiates), the server
+  capabilities (with `extensions`), the instructions and the caching hints.
+  The `data.supported` of `-32022` is the same list.
 - **Results** carry `resultType: "complete"`, the server's identity in
   `_meta["io.modelcontextprotocol/serverInfo"]`, and on `server/discover`,
   `tools/list`, `prompts/list`, `resources/list`, `resources/templates/list`
-  and `resources/read` the caching hints `ttlMs` and `cacheScope`. A field a
-  handler already set (for example an extension method answering with its
-  own `ttlMs`, `cacheScope` or `resultType: "task"`) is kept. `_meta` objects
-  (of results, tools, content blocks) are sent as `_meta`. (Legacy results
-  keep the library's historic behaviour of merging `_meta` members into the
-  enclosing object.)
+  and `resources/read` the caching hints `ttlMs` and `cacheScope` from
+  `mcp_cache_policy`. A result that already has one of these keeps it; the
+  typed results of the built-in handlers have no such fields, so in practice
+  only a raw result of the `fallbackHandler` (an extension method answering
+  with its own `ttlMs`, `cacheScope` or `resultType: "task"`) can. A result
+  that is neither an object nor `null` is answered with `-32603`. `_meta`
+  objects (of results, tools, content blocks) are sent as `_meta`. (Legacy
+  results keep the library's historic behaviour of merging `_meta` members
+  into the enclosing object.)
 - **Removed methods** — `initialize`, `ping`, `logging/setLevel`,
   `resources/subscribe`, `resources/unsubscribe` — are answered with
   `-32601`, as is any unknown method.
 - **Tools**: an unknown tool is `-32602`; with `withToolHandlers`, a call
   that misses a required argument gets a tool result with `isError: true`
   that names the missing arguments (legacy clients keep getting `-32602`).
-  `tools/list` keeps the order the tools were given in.
+  `tools/list` keeps the order the tools were given in, on one page, so a
+  request with a `cursor` gets `-32602` (in both eras). Parameters a tool's
+  input schema marks with `x-mcp-header` have their `Mcp-Param-*` headers
+  checked against the arguments (`-32020` on a mismatch); for a
+  `tools/call` handler of your own, call `paramHeaderMismatch`.
 - **Errors** the revision forbids are not sent: a handler's `-32002` becomes
   `-32602`, `-32042` and other undefined codes from `-32099` to `-32020`
   become `-32603`. Use `resourceNotFound uri` for a missing resource (it picks
   the right code per era) and `requireClientCapabilities` /
-  `rpcErrorWithData` for errors with `data`.
+  `rpcErrorWithData` for errors with `data`; the `data` is attached only to
+  the exact error (code and message) it was set for.
+  `requireClientCapabilities` answers `-32021` in the modern era and
+  `-32602`, which `2025-06-18` defines, to a legacy client whose
+  capabilities are known (stdio).
 - **`subscriptions/listen`**: when the server advertises nothing to subscribe
   to (`listChanged` on tools, prompts or resources, or
-  `resources.subscribe`), `-32601`. Otherwise the stream is acknowledged with
-  an empty filter (the library has no way to send change notifications) and
-  held open with keep-alive comments until the client closes it.
+  `resources.subscribe`), `-32601`. This is a deliberate reading of the
+  schema's `MethodNotFoundError`, which covers a method "gated behind a
+  server capability the server did not advertise". Otherwise a request
+  without a `notifications` object gets `-32602`, and an accepted stream is
+  acknowledged with an empty filter (the library has no way to send change
+  notifications yet), kept open with keep-alive comments every 15 seconds,
+  and ended gracefully by the server (the JSON-RPC response to the listen
+  request) after `mcp_listen_max_lifetime_ms` (default 15 minutes, `Nothing`
+  for no limit) unless the client closes it first. Each open stream holds a
+  connection and a thread. On stdio only the acknowledgement is sent.
 
 ### Caching hints
 
 ```haskell
 state = (initMCPServerState ...)
-  { mcp_cache_ttl_ms = 300000      -- default 0: "immediately stale"
-  , mcp_cache_scope  = CachePublic -- default CachePrivate
+  { mcp_cache_policy = \method ->
+      if method == "resources/read"
+        then CachePolicy 60000 CachePrivate   -- contents depend on the caller
+        else CachePolicy 300000 CachePublic   -- lists are the same for everyone
   }
 ```
 
-The defaults are conservative: `ttlMs: 0` is what clients assume for a server
-that sends no hint, because the library cannot know how often an
+`mcp_cache_policy` is asked for each cacheable method; the default,
+`const defaultCachePolicy`, is `ttlMs: 0` and `cacheScope: "private"` for
+all of them. That is conservative: `ttlMs: 0` is what clients assume for a
+server that sends no hint, because the library cannot know how often an
 application's lists and resources change and cannot notify clients when they
-do; `cacheScope: "private"` keeps caches from being shared across
-authorization contexts. Raise the TTL when the lists are static, and use
-`CachePublic` only when the cacheable results are the same for every user.
-Legacy results never carry the hints.
+do; `"private"` keeps caches from being shared across authorization
+contexts. Raise the TTL when the lists are static, and use `CachePublic`
+only for results that are the same for every user. Legacy results never
+carry the hints.
 
 ### Not supported yet
 
@@ -216,10 +243,31 @@ Legacy results never carry the hints.
   declare `sampling`, `elicitation` or `roots`) or `-32603`.
 - Notifications on a response stream (`notifications/progress`,
   `notifications/message`) and change notifications on `subscriptions/listen`.
-- `x-mcp-header` tool parameters and the matching `Mcp-Param-*` header
-  validation (the headers are ignored; no tool declares one).
-- JSON Schema 2020-12 keywords in tool schemas beyond `type`, `properties`
-  and `required` (the `InputSchema` type models only those).
+- Cancelling a running handler when the client closes the connection.
+- JSON Schema in tool definitions beyond `type`, `properties` and
+  `required` at the root (the `InputSchema` type models only those, so
+  JSON Schema 2020-12 keywords such as `$defs`, `oneOf` or
+  `additionalProperties` cannot be published); arguments are checked only
+  for the presence of `required` keys, not validated against the schema;
+  `outputSchema` and `structuredContent` are object-rooted.
+- The authorization pieces listed below.
+
+### What the application must do itself
+
+- **OAuth protected-resource metadata and the `WWW-Authenticate` challenge.**
+  The library serves no `/.well-known/oauth-protected-resource` document,
+  and its `401` answers carry no `WWW-Authenticate` header; add both (for
+  example in a WAI middleware) when clients discover the authorization
+  server the way the MCP authorization specification describes.
+- **Audience validation of tokens.** With `servant-auth`'s JWT scheme, set
+  `audienceMatches` in the `JWTSettings` to accept only tokens issued for
+  this server; the default accepts any audience.
+- **Scopes and `403 insufficient_scope`.** The library has no notion of
+  scopes and no `403` answer for handlers; check scopes in the handlers (via
+  `getCurrentUser`) and answer with a tool error or a JSON-RPC error.
+- **Origin policy for browsers.** The default, `OriginRejectAll`, refuses
+  every request with an `Origin` header; choose a policy if browsers must
+  reach the server (see below).
 
 ## HTTP behaviour
 
@@ -237,7 +285,7 @@ For every message, and for `2025-06-18` requests:
 | `POST` with a `Content-Type` other than `application/json` | `415`                                                    |
 | `POST` with an `Accept` that excludes `text/event-stream`  | `406`                                                    |
 | `GET`, `DELETE`, any other method                          | `405`, `Allow: POST` (no standalone SSE stream)          |
-| an `Origin` that `mcp_origin_validator` rejects            | `403`                                                    |
+| an `Origin` that `mcp_origin_policy` does not accept (by default, any `Origin`) | `403`                              |
 | a path below `/mcp`                                        | `404`, checked first                                     |
 | (authenticated transport) failed authentication            | `401`, checked right after the path, before all other rows |
 
@@ -259,16 +307,18 @@ For `2026-07-28` requests, after the path, authentication, `Origin`, method,
 
 | Request                                                     | Response                                     |
 |-------------------------------------------------------------|----------------------------------------------|
-| `id` is `null`                                              | `400`, `-32600`                              |
-| `_meta` without `protocolVersion` (a string) or `clientCapabilities` (an object), or with an invalid `logLevel` | `400`, `-32602` |
-| `MCP-Protocol-Version` missing or not the `_meta` version; `Mcp-Method` missing or not the method; `Mcp-Name` missing or not the tool / prompt name or resource URI (`tools/call`, `prompts/get`, `resources/read`; `=?base64?...?=` values are decoded first) | `400`, `-32020` |
-| a protocol version other than `2026-07-28`                  | `400`, `-32022`, `data: {supported, requested}` |
+| `id` is `null`                                              | `400`, `-32600`, without an `id` member      |
+| `_meta` without `protocolVersion` (a string)                | `400`, `-32602`                              |
+| `MCP-Protocol-Version` missing or not the `_meta` version; `Mcp-Method` missing or not the method; `Mcp-Name` missing or not the tool / prompt name or resource URI (`tools/call`, `prompts/get`, `resources/read`; `=?base64?...?=` values are decoded first); any of them repeated with different values | `400`, `-32020` |
+| a `tools/call` / `prompts/get` / `resources/read` body without a string `name` / `uri` | `400`, `-32602` |
+| a protocol version other than `2026-07-28` (whatever the rest of `_meta` holds) | `400`, `-32022`, `data: {supported, requested}` |
+| `_meta` without `clientCapabilities` (an object), or with an invalid `logLevel` | `400`, `-32602` |
 | an `Accept` that excludes `application/json`                | `406`                                        |
 | a result                                                    | `200`, `application/json`                    |
 | `-32601` (unknown or removed method)                        | `404`, `application/json`                    |
-| `-32021` (missing client capability)                        | `400`, `application/json`                    |
+| `-32020` (an `Mcp-Param-*` mismatch) or `-32021` (missing client capability) | `400`, `application/json` |
 | any other JSON-RPC error                                    | `200`, `application/json`                    |
-| an accepted `subscriptions/listen`                          | `200`, `text/event-stream`: the acknowledgement, then keep-alive comments |
+| an accepted `subscriptions/listen`                          | `200`, `text/event-stream`: the acknowledgement, keep-alive comments, and the closing response after the maximum lifetime |
 
 Header names are compared case-insensitively, values case-sensitively after
 trimming surrounding whitespace. Notifications are answered with `202` in
@@ -277,31 +327,30 @@ both revisions.
 ### Origin validation
 
 The MCP specification requires servers to validate the `Origin` header
-against DNS rebinding attacks. Validation is off by default; turn it on for
-any server a browser can reach (including one on `localhost`):
+against DNS rebinding attacks and to answer an invalid one with `403`.
+`mcp_origin_policy` decides; requests without `Origin` (non-browser
+clients) are never affected:
+
+| Policy                         | A request with an `Origin` header             |
+|--------------------------------|-----------------------------------------------|
+| `OriginRejectAll` (default)    | `403`                                         |
+| `OriginAllow predicate`        | served when the predicate accepts the value   |
+| `OriginAllowAny`               | served (the behaviour before this release)    |
 
 ```haskell
+-- browser pages on this machine (http/https, localhost, 127.0.0.1, [::1], any port)
+state = (initMCPServerState ...) { mcp_origin_policy = OriginAllow loopbackOrigin }
+
+-- a known web application
 state = (initMCPServerState ...)
-  { mcp_origin_validator = Just (`elem` ["https://app.example.com"]) }
+  { mcp_origin_policy = OriginAllow (`elem` ["https://app.example.com"]) }
 ```
 
-A request whose `Origin` is present and not accepted is answered with `403`;
-requests without `Origin` (non-browser clients) pass.
-
-An unauthenticated local server is exactly the DNS-rebinding case this
-requirement is about, so a `simpleHttpApp` deployment on `localhost` should
-set a validator restricted to localhost origins, for example:
-
-```haskell
--- http or https, localhost / 127.0.0.1 / [::1], any port or none
-localOnly :: Text -> Bool
-localOnly o = or
-  [ o == base || (base <> ":") `T.isPrefixOf` o
-  | scheme <- ["http://", "https://"]
-  , host <- ["localhost", "127.0.0.1", "[::1]"]
-  , let base = scheme <> host
-  ]
-```
+`OriginAllowAny` is defensible only when every request must carry
+credentials a browser does not attach on its own (a bearer token in
+`Authorization`, no cookies or other ambient credentials). Comparing
+`Origin` with the request's `Host` is no defence: under DNS rebinding the
+browser sends the attacker's host name in both.
 
 ## Per-request context and custom methods
 
@@ -356,7 +405,8 @@ which answers `-32021` otherwise:
 
 In a `2026-07-28` request the library adds `resultType`, the server info and
 (for the cacheable methods) the caching hints only where the result does
-not set them.
+not set them. A fallback result must be a JSON object (or `null`, sent as
+`{}`); anything else is answered with `-32603` in a modern request.
 
 A fully documented example server lives in
 [`mcp-server/example/`](https://github.com/DPella/mcp/tree/main/mcp-server/example).
@@ -376,6 +426,8 @@ A fully documented example server lives in
   every handler
 - **Error helpers**: `requireClientCapabilities`, `resourceNotFound`,
   `rpcErrorWithData`
+- **Origin policy** with a ready-made `loopbackOrigin` predicate; browser
+  origins are refused by default
 - **Tool helpers**: `ToolHandler`, `toolHandler`, `withToolHandlers`,
   `toolTextResult`, `toolTextError`
 - **Server-to-client requests**: `ProcessClientInput` for sampling,

@@ -66,9 +66,12 @@ For revision `2026-07-28` the package also has:
   `_meta`), and `CacheScope` (`"public"` / `"private"`);
 - version constants: `pROTOCOL_VERSION` (`2025-06-18`, unchanged),
   `mODERN_PROTOCOL_VERSION` (`2026-07-28`), `sUPPORTED_MODERN_PROTOCOL_VERSIONS`
-  and `sUPPORTED_LEGACY_PROTOCOL_VERSIONS`;
+  (`["2026-07-28"]`), `sUPPORTED_LEGACY_PROTOCOL_VERSIONS` (`["2025-06-18"]`,
+  what `initialize` negotiates) and `sUPPORTED_PROTOCOL_VERSIONS` (both, the
+  modern one first, as `server/discover` reports them);
 - error codes `hEADER_MISMATCH` (-32020), `mISSING_REQUIRED_CLIENT_CAPABILITY`
-  (-32021) and `uNSUPPORTED_PROTOCOL_VERSION` (-32022);
+  (-32021) and `uNSUPPORTED_PROTOCOL_VERSION` (-32022), and
+  `rESOURCE_NOT_FOUND` (-32002, the legacy code for a missing resource);
 - the reserved `_meta` keys (`mETA_PROTOCOL_VERSION`,
   `mETA_CLIENT_CAPABILITIES`, `mETA_SERVER_INFO`, ...).
 

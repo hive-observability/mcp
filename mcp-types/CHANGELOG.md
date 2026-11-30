@@ -8,10 +8,13 @@
   `resultType`, `ttlMs`, `cacheScope`, `_meta`) and `CacheScope`
   (`CachePublic` / `CachePrivate`, encoded as `"public"` / `"private"`).
 - Constants in `MCP.Protocol`: `mODERN_PROTOCOL_VERSION` (`"2026-07-28"`),
-  `sUPPORTED_MODERN_PROTOCOL_VERSIONS`, `sUPPORTED_LEGACY_PROTOCOL_VERSIONS`
-  (`2025-03-26`, `2025-06-18`, `2025-11-25`), the error codes
-  `hEADER_MISMATCH` (-32020), `mISSING_REQUIRED_CLIENT_CAPABILITY` (-32021)
-  and `uNSUPPORTED_PROTOCOL_VERSION` (-32022), and the reserved `_meta` keys
+  `sUPPORTED_MODERN_PROTOCOL_VERSIONS` (`["2026-07-28"]`),
+  `sUPPORTED_LEGACY_PROTOCOL_VERSIONS` (`["2025-06-18"]`, what `initialize`
+  negotiates), `sUPPORTED_PROTOCOL_VERSIONS` (both, the modern one first),
+  the error codes `hEADER_MISMATCH` (-32020),
+  `mISSING_REQUIRED_CLIENT_CAPABILITY` (-32021),
+  `uNSUPPORTED_PROTOCOL_VERSION` (-32022) and `rESOURCE_NOT_FOUND` (-32002,
+  the legacy code for a missing resource), and the reserved `_meta` keys
   (`mETA_PROTOCOL_VERSION`, `mETA_CLIENT_CAPABILITIES`, `mETA_CLIENT_INFO`,
   `mETA_LOG_LEVEL`, `mETA_SERVER_INFO`, `mETA_SUBSCRIPTION_ID`).
   `pROTOCOL_VERSION` keeps its value, `"2025-06-18"`.
