@@ -71,6 +71,9 @@ createStdioServerState =
         , mcp_handler_init = Nothing -- No user in stdio mode
         , mcp_handler_finalize = mb_handler_finalize
         , mcp_client_capabilities = Nothing
+        , mcp_client_capabilities_raw = Nothing
+        , mcp_protocol_version = Nothing
+        , mcp_request_context = Nothing
         , mcp_log_level = Nothing
         , mcp_pending_responses = mempty
         , mcp_pending_responses_next = 1
@@ -96,7 +99,14 @@ thread, and yields the client-side handles for reading/writing.
 withStdioServer ::
     ((Handle, Handle) -> IO a) ->
     IO a
-withStdioServer f = do
+withStdioServer = withStdioServerState createStdioServerState
+
+-- | 'withStdioServer' with a given initial server state.
+withStdioServerState ::
+    MCPServerState ->
+    ((Handle, Handle) -> IO a) ->
+    IO a
+withStdioServerState initial_state f = do
     -- Pipe for server reading (client writes here)
     (client_to_server_read, client_to_server_write) <- createPipe
     -- Pipe for server writing (client reads here)
@@ -107,7 +117,7 @@ withStdioServer f = do
 
     bracket
         ( do
-            tid <- forkIO $ serveStdio client_to_server_read server_to_client_write createStdioServerState
+            tid <- forkIO $ serveStdio client_to_server_read server_to_client_write initial_state
             -- Small delay to let the server start its loop
             threadDelay 10000
             return tid

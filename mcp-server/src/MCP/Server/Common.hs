@@ -41,6 +41,13 @@ module MCP.Server.Common (
     -- * Per-request authentication
     getCurrentUser,
 
+    -- * Per-request context
+    RequestContext (..),
+    ProtocolEra (..),
+    legacyRequestContext,
+    getRequestContext,
+    withRequestContext,
+
     -- * Type families
     MCPHandlerState,
     MCPHandlerUser,
@@ -73,6 +80,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import MCP.Protocol
 import MCP.Types
+import Network.HTTP.Types (RequestHeaders)
 
 {- | Result of processing an MCP request.
 
@@ -297,7 +305,8 @@ Creates a new server state with:
 * Optional instructions for clients
 * Custom process handlers
 
-Everything else starts empty; in particular 'mcp_origin_validator' is
+Everything else starts empty (no client capabilities, no request context);
+in particular 'mcp_origin_validator' is
 'Nothing' (no @Origin@ restriction).  Set further fields with a record
 update, e.g.
 @(initMCPServerState ...){mcp_origin_validator = Just (== \"https:\/\/app.example.com\")}@.
@@ -326,6 +335,9 @@ initMCPServerState init_state handler_init handler_finalize server_caps impl ins
         , mcp_handler_init = handler_init
         , mcp_handler_finalize = handler_finalize
         , mcp_client_capabilities = Nothing
+        , mcp_client_capabilities_raw = Nothing
+        , mcp_protocol_version = Nothing
+        , mcp_request_context = Nothing
         , mcp_log_level = Just Warning
         , mcp_pending_responses = IM.empty
         , mcp_pending_responses_next = 0
@@ -352,6 +364,109 @@ Returns 'Nothing' under transports that do not perform per-request auth
 -}
 getCurrentUser :: MCPServerT (Maybe MCPHandlerUser)
 getCurrentUser = gets mcp_current_user
+
+{- | The generation of the MCP protocol a request belongs to.
+
+The revisions up to @2025-11-25@ are session based: the client sends
+@initialize@ once, and the protocol version and client capabilities agreed
+there hold for every later request.  From @2026-07-28@ on, the protocol is
+stateless: there is no @initialize@, and every request carries the protocol
+version, the client capabilities and the log level in its @_meta@.
+-}
+data ProtocolEra
+    = -- | A request of a session-based revision (@2025-11-25@ and earlier).
+      LegacyEra
+    | -- | A request of a stateless revision (@2026-07-28@ and later).
+      ModernEra
+    deriving (Show, Eq, Ord, Enum, Bounded)
+
+{- | Facts about the request currently being processed, for handlers to read
+with 'getRequestContext'.
+
+A field is 'Nothing' when the transport does not know the fact for this
+request.  What the transports fill in:
+
+* __HTTP__ (both transports in "MCP.Server.HTTP"): 'request_http_headers'
+  always; 'request_protocol_version' from the @MCP-Protocol-Version@ request
+  header when present (as sent, not validated).  The client capabilities
+  are not known: HTTP has no sessions to remember the ones a client sent
+  with @initialize@.
+* __stdio__ ('MCP.Server.Stdio.serveStdio'): once the client has sent
+  @initialize@, the protocol version the server answered it with, and the
+  client capabilities it carried (typed and raw).  No HTTP headers.
+
+In this version every request belongs to the 'LegacyEra'.  For a
+'ModernEra' request the protocol version, client capabilities and log level
+will come from the request's own @_meta@.
+-}
+data RequestContext = RequestContext
+    { request_era :: ProtocolEra
+    -- ^ The protocol generation the request belongs to
+    , request_protocol_version :: Maybe Text
+    -- ^ The protocol version in effect for the request, if known
+    , request_client_capabilities :: Maybe ClientCapabilities
+    {- ^ The client's capabilities, if known and decodable.  When the raw
+    capabilities do not decode as t'ClientCapabilities', this is 'Nothing'
+    while 'request_client_capabilities_raw' still holds them.
+    -}
+    , request_client_capabilities_raw :: Maybe Aeson.Value
+    {- ^ The client's capabilities exactly as the client sent them, if known.
+    Use it for members t'ClientCapabilities' does not model, e.g.
+    @elicitation.url@ or @sampling.tools@.
+    -}
+    , request_log_level :: Maybe LoggingLevel
+    {- ^ The log level the request asks for, if any.  Always 'Nothing' in the
+    'LegacyEra', where the client sets the level for the whole session with
+    @logging\/setLevel@, which is kept in 'mcp_log_level'.
+    -}
+    , request_http_headers :: Maybe RequestHeaders
+    -- ^ All headers of the HTTP request; 'Nothing' on the stdio transport
+    }
+    deriving (Show, Eq)
+
+{- | A 'LegacyEra' context in which nothing is known.  The transports start
+from it; applications that call 'processMethod' directly (for example in
+tests) can use it with 'withRequestContext', e.g.
+@withRequestContext legacyRequestContext{request_protocol_version = Just \"2025-06-18\"}@.
+-}
+legacyRequestContext :: RequestContext
+legacyRequestContext =
+    RequestContext
+        { request_era = LegacyEra
+        , request_protocol_version = Nothing
+        , request_client_capabilities = Nothing
+        , request_client_capabilities_raw = Nothing
+        , request_log_level = Nothing
+        , request_http_headers = Nothing
+        }
+
+{- | Read the context of the request currently being processed: era,
+protocol version, client capabilities, log level and HTTP headers (see
+t'RequestContext').
+
+Like 'getCurrentUser' it is set by the transports before each handler runs
+(including the continuation of a 'ProcessClientInput') and cleared
+afterwards.  Returns 'Nothing' when no transport set it, e.g. when
+'processMethod' is called directly without 'withRequestContext'.
+-}
+getRequestContext :: MCPServerT (Maybe RequestContext)
+getRequestContext = gets mcp_request_context
+
+{- | Run an action with 'mcp_request_context' set to the given context, and
+clear it ('Nothing') afterwards.  This is what the transports do around
+every handler call; it is exported for applications that call
+'processMethod' directly.
+
+If the action throws an exception, the state it changed is lost with it
+(that is how t'StateT' over t'IO' behaves), so the caller's state, in which
+the context is not set, stays in effect.
+-}
+withRequestContext :: RequestContext -> StateT MCPServerState IO a -> StateT MCPServerState IO a
+withRequestContext ctx action = do
+    modify $ \st -> st{mcp_request_context = Just ctx}
+    res <- action
+    modify $ \st -> st{mcp_request_context = Nothing}
+    return res
 
 {- | Type family used to configure the handler state threaded through 'MCPServerT'.
 Users must provide a type instance before using the MCP server, e.g.
@@ -409,7 +524,19 @@ data MCPServerState = MCPServerState
     , mcp_handler_finalize :: Maybe (MCPHandlerState -> IO MCPHandlerState)
     -- ^ Finalize the handler state after each request
     , mcp_client_capabilities :: Maybe ClientCapabilities
-    -- ^ Client's declared capabilities
+    -- ^ Client's declared capabilities, as sent with the last @initialize@.
+    -- Process-wide: on the HTTP transports, which have no sessions, it holds
+    -- whichever client initialized last; use 'getRequestContext' instead.
+    , mcp_client_capabilities_raw :: Maybe Aeson.Value
+    -- ^ The same capabilities as the client sent them (raw JSON), see
+    -- 'request_client_capabilities_raw'.
+    , mcp_protocol_version :: Maybe Text
+    -- ^ The protocol version the last @initialize@ was answered with.
+    -- Process-wide like 'mcp_client_capabilities'.
+    , mcp_request_context :: Maybe RequestContext
+    -- ^ Context of the request currently being processed.  Set per request
+    -- by every transport before each handler runs and cleared afterward.
+    -- Prefer reading this via 'getRequestContext'.
     , mcp_log_level :: Maybe LoggingLevel
     -- ^ Log level
     , mcp_pending_responses :: IntMap (MVar Aeson.Value)
@@ -534,6 +661,8 @@ processMethod _ "initialize" p
             s
                 { mcp_server_initialized = True
                 , mcp_client_capabilities = Just capabilities
+                , mcp_client_capabilities_raw = rawCapabilities p
+                , mcp_protocol_version = Just pROTOCOL_VERSION
                 }
         let result =
                 InitializeResult
@@ -545,6 +674,11 @@ processMethod _ "initialize" p
                     }
         return $ ProcessSuccess $ toJSON result
 processMethod _ _ _ = method_not_found
+
+-- | The @capabilities@ member of @initialize@ params, as sent.
+rawCapabilities :: Aeson.Value -> Maybe Aeson.Value
+rawCapabilities (Aeson.Object o) = KM.lookup "capabilities" o
+rawCapabilities _ = Nothing
 
 -- | Standard JSON-RPC error responses
 missing_params :: StateT MCPServerState IO (ProcessResult Aeson.Value)

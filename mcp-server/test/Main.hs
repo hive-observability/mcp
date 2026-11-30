@@ -13,6 +13,7 @@ module Main where
 import MCP.CommonSpec qualified as CommonSpec
 import MCP.HTTPConformance qualified as HTTPConformance
 import MCP.Integration qualified as Integration
+import MCP.RequestContextSpec qualified as RequestContextSpec
 import MCP.SimpleHTTPIntegration qualified as SimpleHTTPIntegration
 import MCP.StdioIntegration qualified as StdioIntegration
 import Test.Hspec (describe, hspec)
@@ -26,3 +27,4 @@ main = hspec $ do
         Integration.integrationSpec
         SimpleHTTPIntegration.simpleHTTPIntegrationSpec
         StdioIntegration.stdioIntegrationSpec
+        RequestContextSpec.requestContextSpec

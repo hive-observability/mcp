@@ -12,6 +12,26 @@
   (`initMCPServerState`) is `Nothing`, so existing deployments are not
   restricted. The 2025-06-18 specification requires servers to validate
   `Origin` against DNS rebinding; set it for any server a browser can reach.
+- Per-request context for handlers, read with
+  `getRequestContext :: MCPServerT (Maybe RequestContext)` in the style of
+  `getCurrentUser`. A `RequestContext` holds the protocol era of the request
+  (`ProtocolEra`: `LegacyEra` or `ModernEra`), the protocol version in effect,
+  the client capabilities (typed, and the raw JSON), the requested log level
+  and the HTTP request headers; each is `Nothing` when unknown. Every
+  transport sets it before a handler runs, including the continuation of a
+  `ProcessClientInput`, and clears it afterwards, also when the handler
+  fails or throws. In this version every request is `LegacyEra`; the HTTP
+  transports fill in the headers and the `MCP-Protocol-Version` header's
+  value (client capabilities are unknown there: there are no sessions), the
+  stdio transport the version and capabilities of `initialize`. Also new:
+  `legacyRequestContext`, `withRequestContext` (for applications that call
+  `processMethod` directly), `MCP.Server.HTTP.Internal.httpRequestContext`,
+  and the `MCPServerState` fields `mcp_request_context`,
+  `mcp_client_capabilities_raw` (the raw capabilities of `initialize`) and
+  `mcp_protocol_version` (the version `initialize` was answered with).
+- `ServerCapabilities` and `ClientCapabilities` (from `mcp-types`) have an
+  `extensions` map for MCP extensions (revision `2026-07-28`), omitted from
+  the JSON when `Nothing`; see the `mcp-types` changelog.
 
 ### Changed
 - **Breaking**: the authentication scheme of the authenticated HTTP transport
@@ -121,6 +141,14 @@
   ```
 - Clients that treated the `200` + `"ok"` reply to a notification as success
   must accept `202` (every Streamable HTTP client does).
+- `ServerCapabilities` has a new field, `extensions`. Code that builds it
+  with record syntax adds `extensions = Nothing` (the JSON sent to clients is
+  then unchanged); positional construction takes one more argument.
+- `MCPServerState` has three new fields, `mcp_request_context`,
+  `mcp_client_capabilities_raw` and `mcp_protocol_version`.
+  `initMCPServerState` keeps its arguments and sets them to `Nothing`;
+  record updates keep compiling. Code that builds `MCPServerState` with
+  record syntax adds the three fields with `Nothing`.
 
 ## 0.3.2.0
 

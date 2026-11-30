@@ -114,6 +114,7 @@ test-suite test-mcp
     MCP.CommonSpec
     MCP.HTTPConformance
     MCP.Integration
+    MCP.RequestContextSpec
     MCP.SimpleHTTPIntegration
     MCP.StdioIntegration
     MCP.TestServer

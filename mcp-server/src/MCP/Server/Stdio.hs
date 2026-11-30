@@ -46,6 +46,11 @@ One process serves one client, so the lifecycle is enforced: until the
 client has sent @initialize@, every request but @ping@ and @initialize@ is
 answered with @-32002@ (see 'processMethod').
 
+Handlers can read the request context with 'getRequestContext': after
+@initialize@ it holds the protocol version the server answered with and the
+client capabilities the client sent (typed and raw); it has no HTTP headers.
+'getCurrentUser' is not touched by this transport.
+
 __Note:__ When a handler returns 'ProcessClientInput', the server writes a
 request to the client and blocks on the input handle until a response
 arrives.  There is no timeout — if the client never responds, the server
@@ -114,13 +119,18 @@ serveStdio h_in h_out initial_state = do
                         else do
                             cur_st <- readIORef state_ref
                             let initialized = mcp_server_initialized cur_st
+                                ctx = stdioRequestContext cur_st
 
-                            -- Process the request
-                            (res, new_st) <- runStateT (processMethod initialized method params) cur_st
+                            -- Process the request with its context set
+                            -- (cleared again by withRequestContext)
+                            (res, new_st) <-
+                                flip runStateT cur_st $
+                                    withRequestContext ctx $
+                                        processMethod initialized method params
                             writeIORef state_ref new_st
 
                             -- Handle ProcessClientInput by synchronous read/write
-                            final_res <- resolveClientInput state_ref res
+                            final_res <- resolveClientInput ctx state_ref res
 
                             -- Convert result to response message
                             case final_res of
@@ -155,8 +165,12 @@ serveStdio h_in h_out initial_state = do
 
     -- \| Resolve ProcessClientInput by writing a request to the client and
     -- reading the response synchronously from stdin.
-    resolveClientInput :: IORef MCPServerState -> ProcessResult Aeson.Value -> IO (ProcessResult Aeson.Value)
-    resolveClientInput state_ref = \case
+    resolveClientInput ::
+        RequestContext ->
+        IORef MCPServerState ->
+        ProcessResult Aeson.Value ->
+        IO (ProcessResult Aeson.Value)
+    resolveClientInput ctx state_ref = \case
         ProcessClientInput ci_mthd ci_params ci_cont -> do
             -- Assign a request ID
             st <- readIORef state_ref
@@ -174,11 +188,12 @@ serveStdio h_in h_out initial_state = do
                 Right (ResponseMessage (JSONRPCResponse _ _ result)) -> do
                     -- Run the continuation with the client's response
                     cur_st <- readIORef state_ref
-                    (cont_result, new_st) <- runStateT (runExceptT $ ci_cont result) cur_st
+                    (cont_result, new_st) <-
+                        runStateT (withRequestContext ctx (runExceptT $ ci_cont result)) cur_st
                     writeIORef state_ref new_st
                     case cont_result of
                         Left err -> return $ ProcessServerError err
-                        Right next_res -> resolveClientInput state_ref next_res
+                        Right next_res -> resolveClientInput ctx state_ref next_res
                 Right (ErrorMessage (JSONRPCError _ _ (JSONRPCErrorInfo _ err_msg _))) ->
                     return $ ProcessServerError err_msg
                 _ ->
@@ -190,3 +205,16 @@ serveStdio h_in h_out initial_state = do
         BSL.hPut h_out (encode msg)
         BSL.hPut h_out "\n"
         hFlush h_out
+
+{- | The context of a request on the stdio transport: one process serves one
+client, so the protocol version and client capabilities of its
+@initialize@ hold for every later request.  Before @initialize@ (and for the
+@initialize@ request itself) they are not known.
+-}
+stdioRequestContext :: MCPServerState -> RequestContext
+stdioRequestContext st =
+    legacyRequestContext
+        { request_protocol_version = mcp_protocol_version st
+        , request_client_capabilities = mcp_client_capabilities st
+        , request_client_capabilities_raw = mcp_client_capabilities_raw st
+        }
