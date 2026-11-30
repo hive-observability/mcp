@@ -769,6 +769,23 @@ httpSpec t = describe (transport_name t) $ around (withModern t) $ do
             forM_ ["'Bad Name'", "'' of", "type number", "type array", "type object", "'Dup'", "'dup'", "deep.items"] $ \needle ->
                 (needle, any (needle `T.isInfixOf`) problems) `shouldBe` (needle, True)
             headerAnnotationProblems [toolOf (toolHandler "fine" Nothing regionValid (const (pure (ProcessSuccess (toolTextResult [])))))] `shouldBe` []
+        it "does not let an otherwise invalid annotation collide with a valid one" $ \_ -> do
+            let schema =
+                    InputSchema
+                        "object"
+                        ( Just $
+                            Map.fromList
+                                [ ("good", object ["type" .= ("string" :: Text), "x-mcp-header" .= ("Dup" :: Text)])
+                                , ("blob", object ["type" .= ("object" :: Text), "x-mcp-header" .= ("dup" :: Text)])
+                                ]
+                        )
+                        Nothing
+                problems = schemaHeaderAnnotationProblems schema
+            length problems `shouldBe` 1
+            any ("type object" `T.isInfixOf`) problems `shouldBe` True
+            case properties (sanitizeHeaderAnnotations schema) >>= Map.lookup "good" of
+                Just (Aeson.Object o) -> KM.lookup "x-mcp-header" o `shouldBe` Just "Dup"
+                other -> expectationFailure ("expected the good property, got " <> show other)
         it "publishes only the valid annotations and enforces only those" $ \_ -> do
             st <- newMVar $
                 initMCPServerState
@@ -1255,7 +1272,6 @@ listenSpec = describe "subscriptions/listen" $ do
                 , ["notifications" .= object ["toolsListChanged" .= ("yes" :: Text)]]
                 , ["notifications" .= object ["resourceSubscriptions" .= (5 :: Int)]]
                 , ["notifications" .= object ["resourceSubscriptions" .= [toJSON (1 :: Int)]]]
-                , ["notifications" .= object ["promptsListChanged" .= Aeson.Null]]
                 ]
                 $ \ps -> do
                 resp <- send app HTTP.methodPost "/mcp" (modernHeaders "subscriptions/listen" Nothing <> auth) (encode (modernReq 91 "subscriptions/listen" ps))
@@ -1264,6 +1280,9 @@ listenSpec = describe "subscriptions/listen" $ do
         (st, _) <- newModernState
         mcp_listen_max_lifetime_ms <$> readMVar st `shouldReturn` Just 1800000
         let req = modernReq 92 "subscriptions/listen" ["notifications" .= object ["toolsListChanged" .= True, "resourceSubscriptions" .= ["file:///a" :: Text], "futureThing" .= (1 :: Int)]]
+        forM_ [["toolsListChanged" .= Aeson.Null], ["resourceSubscriptions" .= Aeson.Null, "promptsListChanged" .= Aeson.Null]] $ \members -> do
+            nresp <- core st (modernHeaders "subscriptions/listen" Nothing) (modernReq 93 "subscriptions/listen" ["notifications" .= object members])
+            lookup "Content-Type" (mcp_http_response_headers nresp) `shouldBe` Just "text/event-stream"
         resp <- core st (modernHeaders "subscriptions/listen" Nothing) req
         HTTP.statusCode (mcp_http_status resp) `shouldBe` 200
         lookup "Content-Type" (mcp_http_response_headers resp) `shouldBe` Just "text/event-stream"

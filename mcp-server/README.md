@@ -203,9 +203,11 @@ What a modern client sees:
   become `-32603`. Use `resourceNotFound uri` for a missing resource (it picks
   the right code per era) and `requireClientCapabilities` /
   `rpcErrorWithData` for errors with `data`; the `data` is attached only to
-  the exact error (code and message) it was set for, and is cleared at the
-  end of every request step whatever its outcome, so it never reaches
-  another request.
+  an error of the same request with the same code and message (so a
+  declining fallback that stored data under the library's own `-32601`
+  answer would see it attached), and is cleared at the end of every
+  request step whatever its outcome, so it never reaches another
+  request.
   `requireClientCapabilities` answers `-32021` in the modern era and
   `-32602`, which `2025-06-18` defines, to a legacy client whose
   capabilities are known (stdio).

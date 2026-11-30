@@ -351,8 +351,8 @@ established).  The method set of the modern era is decided here, before
   listen to); then @-32602@ unless @params.notifications@ is an object
   whose known members have the schema's types (@toolsListChanged@,
   @promptsListChanged@, @resourcesListChanged@: booleans;
-  @resourceSubscriptions@: an array of strings; unknown members are
-  ignored); then 'ModernListen';
+  @resourceSubscriptions@: an array of strings; a @null@ member counts as
+  absent, unknown members are ignored); then 'ModernListen';
 * anything else: the handlers, as 'processMethod' routes them (the
   'fallbackHandler' is consulted exactly when the library has no handler of
   its own for the method, e.g. for extension methods; never gated on
@@ -405,7 +405,9 @@ runModernRequest mthd params
   where
     methodNotFound = JSONRPCErrorInfo mETHOD_NOT_FOUND "Method not found" Nothing
     -- The schema's SubscriptionFilter: three optional booleans and an
-    -- optional list of resource URIs; unknown members are ignored.
+    -- optional list of resource URIs; unknown members are ignored, and a
+    -- member given as null counts as absent (some clients send "not
+    -- requested" that way).
     filterProblem f =
         case [ "params.notifications." <> k <> " must be " <> expected
              | (k, expected, ok) <-
@@ -415,6 +417,7 @@ runModernRequest mthd params
                 , ("resourceSubscriptions", "an array of strings", isStrings)
                 ]
              , Just v <- [KM.lookup (Key.fromText k) f]
+             , v /= Aeson.Null
              , not (ok v)
              ] of
             (why : _) -> Just why

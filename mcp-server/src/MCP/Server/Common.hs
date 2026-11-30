@@ -906,8 +906,10 @@ description of each invalid one.  An annotation is valid when it
   not allowed);
 * is reachable from the root through @properties@ keys only (not under
   @items@, a composition or conditional keyword, @$defs@, ...);
-* differs from every other annotation of the schema in more than letter
-  case (all annotations of a group that differs only in case are invalid).
+* differs in more than letter case from every other annotation of the
+  schema that passes the checks above (all annotations of a group that
+  differs only in case are invalid; one that is invalid anyway does not
+  count).
 -}
 headerAnnotations :: InputSchema -> ([(Text, [Text])], [Text])
 headerAnnotations InputSchema{properties = props} =
@@ -954,9 +956,17 @@ headerAnnotations InputSchema{properties = props} =
         Aeson.String _ -> True
         _ -> False
     folded h = T.toLower h
-    duplicated h = length [() | (h', _, _) <- named, folded h' == folded h] > 1
+    -- Only annotations that pass the other checks can collide: an
+    -- annotation that is invalid anyway does not invalidate a valid one.
+    duplicated h = length [() | a@(h', _, _) <- named, basicProblem a == Nothing, folded h' == folded h] > 1
 
-    problemOf (h, path, ty)
+    problemOf a@(h, path, _)
+        | Just p <- basicProblem a = Just p
+        | duplicated h =
+            Just ("x-mcp-header '" <> h <> "' of " <> showPath path <> " differs from another annotation only in case")
+        | otherwise = Nothing
+
+    basicProblem (h, path, ty)
         | T.null h || not (T.all tchar h) =
             Just ("x-mcp-header '" <> quoteClientValue h <> "' of " <> showPath path <> " is not an HTTP field-name token")
         | ty `notElem` map Just ["integer", "string", "boolean"] =
@@ -965,8 +975,6 @@ headerAnnotations InputSchema{properties = props} =
                     <> maybe "(none)" id' ty
                     <> "; only integer, string and boolean are allowed"
                 )
-        | duplicated h =
-            Just ("x-mcp-header '" <> h <> "' of " <> showPath path <> " differs from another annotation only in case")
         | otherwise = Nothing
     id' t = t
 
@@ -1257,11 +1265,15 @@ handlers return the result as usual:
 handler params = rpcErrorWithData iNVALID_PARAMS \"Unknown region\" (object [\"region\" .= r])
 @
 
-The data is bound to this code and message: it is attached only when the
-request ends with a 'ProcessRPCError' with the same code and message (a
-handler that inspects the result and returns another error, or a declining
-'fallbackHandler' after which the library answers @-32601@, sends no
-stale @data@).  The last call wins.
+The data is bound to this code and message and to the current request: it
+is attached only when this same request ends with a 'ProcessRPCError' with
+the same code and message, and it is cleared when the request ends, so it
+never reaches another request.  Within the request the binding is by code
+and message only: a different error (e.g. a handler that inspects the
+result and returns another error) gets no @data@, but an error that happens
+to have the same code and message does (e.g. a declining 'fallbackHandler'
+that stored data under @-32601@ \"Method not found\", the library's own
+answer).  The last call wins.
 -}
 rpcErrorWithData :: Int -> Text -> Aeson.Value -> MCPServerT (ProcessResult a)
 rpcErrorWithData code msg err_data = do

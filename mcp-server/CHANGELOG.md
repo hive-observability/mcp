@@ -47,7 +47,8 @@ catch-all handler, `extensions`), and the new revision. Requires
   - `subscriptions/listen` is `-32601` when the server advertises nothing to
     subscribe to (a deliberate reading of the schema's
     `MethodNotFoundError`), `-32602` without a `notifications` object, and
-    `-32602` when a known member of it has the wrong type, and otherwise
+    `-32602` when a known member of it has the wrong type (`null` counts as
+    absent), and otherwise
     acknowledged with an empty filter on an SSE stream with keep-alive
     comments every 15 seconds, which the server ends gracefully (the
     response to the listen request) after `mcp_listen_max_lifetime_ms`
