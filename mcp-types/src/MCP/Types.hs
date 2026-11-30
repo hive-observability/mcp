@@ -1022,10 +1022,10 @@ revisions @2025-06-18@, @2025-11-25@ and @2026-07-28@ decode:
   are ignored.
 * The contents of @sampling@ (@context@, @tools@) and @elicitation@
   (@form@, @url@), which the newer revisions added, are accepted and
-  ignored: 'SamplingCapability' and 'ElicitationCapability' only record
+  ignored: t'SamplingCapability' and t'ElicitationCapability' only record
   that the capability is present.  Code that needs those members reads the
   raw JSON the server keeps next to the decoded value (see
-  @RequestContext@ in "MCP.Server.Common" of the @mcp@ package).
+  @RequestContext@ in module @MCP.Server.Common@ of the @mcp@ package).
 -}
 data ClientCapabilities = ClientCapabilities
     { roots :: Maybe RootsCapability

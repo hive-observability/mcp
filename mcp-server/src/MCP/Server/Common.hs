@@ -478,8 +478,8 @@ legacyRequestContext =
         }
 
 {- | Read the context of the request currently being processed: era,
-protocol version, client capabilities, log level and HTTP headers (see
-t'RequestContext').
+protocol version, client capabilities, log level and HTTP headers, see the
+type t'RequestContext'.
 
 Like 'getCurrentUser' it is set by the transports before each handler runs
 (including the continuation of a 'ProcessClientInput') and cleared

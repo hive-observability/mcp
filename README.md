@@ -21,7 +21,9 @@ This repository provides a type-safe implementation of the Model Context Protoco
   notifications, `405` for `GET`, optional `Origin` validation); see
   `mcp-server/README.md`
 - **Pluggable Authentication**: `servant-auth-server` schemes chosen via the `MCPAuth` type family (e.g. JWT)
-- **Extensible Server Interface**: Configurable handler framework for implementing custom MCP servers
+- **Extensible Server Interface**: Configurable handler framework for implementing custom MCP servers,
+  with a catch-all handler for the methods of MCP extensions, a per-request context
+  (protocol version, client capabilities, HTTP headers) and an `extensions` map on capabilities
 - **Tool Framework**: Helper functions for defining tools with input validation and structured results
 
 ## Architecture
