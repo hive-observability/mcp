@@ -9,6 +9,56 @@
   family exported from `MCP.Server.Common` (and `MCP.Server`). The library
   provides no instance, so any scheme with a `servant-auth-server` `IsAuth`
   instance can be plugged in (for example an opaque-token lookup).
+- **Breaking**: both HTTP transports are now a Servant `Raw` endpoint at
+  `/mcp` that hands every request to one core,
+  `MCP.Server.HTTP.Internal.handleMCPHTTPRequest`. The core receives the
+  method, headers and body (`MCPHTTPRequest`) and returns status, headers and
+  body (`MCPHTTPResponse`), so the library, not Servant's content
+  negotiation, decides every response. Types:
+  - `MCPAPI = "mcp" :> Auth MCPAuth MCPHandlerUser :> Raw` (was a `StreamPost`
+    and a `StreamGet` route); `mcpAPI` keeps its type
+    `MVar MCPServerState -> Server MCPAPI`, which now unfolds to
+    `AuthResult MCPHandlerUser -> Tagged Handler Application`.
+  - `SimpleHTTPAPI = "mcp" :> Raw`; `simpleHttpApp` is unchanged.
+  - `handleMCPRequest :: MVar MCPServerState -> AuthResult MCPHandlerUser ->
+    Tagged Handler Application` (was a `StreamPost` handler taking the
+    decoded `JSONRPCMessage`).
+  - Removed `handleMCPEvents` (the `GET` handler) and
+    `MCP.Server.HTTP.Internal.handleMCPRequestCore`; added
+    `MCPHTTPRequest`, `MCPHTTPResponse`, `MCPHTTPBody`, `MCPEventStream`,
+    `handleMCPHTTPRequest`, `mcpHTTPApplication`, `mcpHTTPResponseToWai`
+    and `renderSSEEvent` to `MCP.Server.HTTP.Internal`. `JSONRPCFrame` and
+    `JSONRPCEvent` stay.
+  - `mcp` now depends on `http-types` directly (it already did through
+    `servant` and `wai`).
+- The HTTP transports follow the Streamable HTTP transport of MCP
+  `2025-06-18` where they deviated from it:
+  - A `POST`ed notification, response or client error is answered with
+    `202 Accepted` and no body (was `200` with an SSE event carrying a
+    made-up `"ok"` notification, or an empty stream, or `400` for a client
+    error). A response to a server-to-client request (`ProcessClientInput`)
+    still wakes the request waiting for it; a response that no request waits
+    for is answered with `400` and a JSON-RPC error without id (was a stream
+    aborted after `200`).
+  - A body that is not JSON is answered with `400` and JSON-RPC error
+    `-32700`; JSON that is not a single JSON-RPC message, a request with a
+    wrong `jsonrpc` version or with an invalid `id`, with `400` and `-32600`
+    (was `400` with a plain-text or Servant-generated body).
+  - `GET`, `DELETE` and every other method but `POST` are answered with
+    `405 Method Not Allowed` and `Allow: POST`; the server offers no
+    standalone SSE stream (`GET` used to return `200` with an empty stream).
+  - A `ProcessServerError` is sent as JSON-RPC error `-32603` (internal
+    error) on the response stream, also when it comes from the continuation
+    of a `ProcessClientInput`; the stream used to be aborted after its `200`
+    had been sent.
+  - On the authenticated route, authentication is checked first: an
+    unauthenticated request gets `401` whatever its method, content type or
+    body (unauthenticated malformed bodies used to get `400`/`415`, other
+    methods `405`). The `401` bodies are unchanged.
+  - Unchanged: a request is answered with `200` and an SSE stream whose
+    frames are byte-for-byte what they were; a wrong or missing
+    `Content-Type` gets `415`; an `Accept` header that excludes
+    `text/event-stream` gets `406`; a path below `/mcp` gets `404`.
 
 ### Fixed
 - `withToolHandlers` answers a `tools/call` for an unknown tool name with
@@ -34,6 +84,14 @@
   Without it, `serveWithContext (Proxy @MCPAPI) ...` fails to compile with
   `No instance for 'AreAuths MCPAuth ...'`. Applications that only use the
   stdio transport or `simpleHttpApp` need no instance.
+- Code that only serves `MCPAPI` with `serveWithContext` or
+  `hoistServerWithContext ... (mcpAPI state)`, or calls `simpleHttpApp`,
+  compiles unchanged. Code that called `handleMCPEvents` or
+  `handleMCPRequestCore`, or took the old route structure apart
+  (`postHandler :<|> getHandler`), must use `mcpAPI`, `simpleHttpApp` or
+  `MCP.Server.HTTP.Internal.mcpHTTPApplication` instead.
+- Clients that treated the `200` + `"ok"` reply to a notification as success
+  must accept `202` (every Streamable HTTP client does).
 
 ## 0.3.2.0
 

@@ -98,7 +98,7 @@ serverLifecycleSpec = describe "Server Lifecycle" $ do
             -- after successful initialization, the client sends notification to
             -- indicate readiness
             let notify_request = toJSON createInitializedNotification
-            mcpPostRequestOk headers notify_request
+            mcpPostAccepted headers notify_request
 
 -- | Test JWT authentication scenarios
 authenticationSpec :: SpecWith (AuthServer.JWTSettings, Application)
@@ -245,17 +245,30 @@ endpointsSpec = describe "Endpoint Health Check" $ do
 -- | Test error handling scenarios
 errorHandlingSpec :: SpecWith (AuthServer.JWTSettings, Application)
 errorHandlingSpec = describe "Error Handling" $ do
-    it "handles malformed JSON requests" $ do
+    it "answers malformed JSON from an unauthenticated client with 401" $ do
         let headers = [("Content-Type", "application/json")]
-        mcpPostRequestExpects headers "invalid json" 400
+        mcpPostRequestExpects headers "invalid json" 401
+
+    it "answers a wrong content type from an unauthenticated client with 401" $
+        post "/mcp" "some text" `shouldRespondWith` 401
+
+    it "answers an empty body from an unauthenticated client with 401" $ do
+        let headers = [("Content-Type", "application/json")]
+        mcpPostRequestExpects headers "" 401
+
+    it "handles malformed JSON requests" $
+        withAuthenticatedRequest $ \headers ->
+            mcpPostRequestExpects headers "invalid json" 400
 
     it "handles requests with wrong content type" $
-        post "/mcp" "some text" `shouldRespondWith` 415
+        withAuthenticatedRequest $ \headers -> do
+            let text_headers =
+                    ("Content-Type", "text/plain") : filter ((/= "Content-Type") . fst) headers
+            postWith "/mcp" text_headers "some text" `shouldRespondWith` 415
 
-    it "handles empty requests" $ do
-        let headers = [("Content-Type", "application/json")]
-        -- should auth fail first (401)?
-        mcpPostRequestExpects headers "" 400
+    it "handles empty requests" $
+        withAuthenticatedRequest $ \headers ->
+            mcpPostRequestExpects headers "" 400
 
     it "handles large requests appropriately" $ do
         withAuthenticatedRequest $ \headers -> do
@@ -343,12 +356,12 @@ protocolMethodsSpec = describe "Protocol Methods" $ do
             withValidJSONRPCErrorResponse resp 2 $ \err_info ->
                 code err_info `shouldBe` mETHOD_NOT_FOUND
 
-    it "handles GET /mcp with valid authentication" $
+    it "answers GET /mcp with valid authentication with 405" $
         withAuthenticatedRequest $ \headers -> do
             let get_headers = filter (\(h, _) -> h /= "Content-Type") headers
             let auth_header = filter (\(h, _) -> h == "Authorization") get_headers
             resp <- getWithHeaders "/mcp" auth_header
-            liftIO $ HTTP.statusCode (simpleStatus resp) `shouldBe` 200
+            liftIO $ HTTP.statusCode (simpleStatus resp) `shouldBe` 405
 
 -- | Test tool call error scenarios
 toolErrorSpec :: SpecWith (AuthServer.JWTSettings, Application)

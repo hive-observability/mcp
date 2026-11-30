@@ -115,7 +115,7 @@ protocolFlowSpec = describe "Protocol Flow" $ do
         withValidSimpleHTTPResponse resp_init 1 validateInitializationResponse
 
         let notify_request = toJSON createInitializedNotification
-        mcpPostRequestOk headers notify_request
+        mcpPostAccepted headers notify_request
 
     it "rejects request with wrong jsonrpc version" $ do
         let invalid_request =
@@ -123,8 +123,8 @@ protocolFlowSpec = describe "Protocol Flow" $ do
                     createJSONRPCRequest (Just "1.0") (1 :: Int) "ping" Aeson.Null
         mcpPostRequestExpects headers invalid_request 400
 
-    it "accepts GET /mcp" $
-        get "/mcp" `shouldRespondWith` 200
+    it "answers GET /mcp with 405" $
+        get "/mcp" `shouldRespondWith` 405
 
 -- ---------------------------------------------------------------------------
 -- Endpoint tests
@@ -205,7 +205,7 @@ withInitializedSimpleHTTP f = do
     let init_request = toJSON createInitializeRequest
     mcpPostRequestOk headers init_request
     let notify_request = toJSON createInitializedNotification
-    mcpPostRequestOk headers notify_request
+    mcpPostAccepted headers notify_request
     f
 
 -- | Parse and validate a SimpleHTTP JSON-RPC response

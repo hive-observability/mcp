@@ -1,0 +1,416 @@
+{-# LANGUAGE DataKinds #-}
+{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE ImportQualifiedPost #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TypeFamilies #-}
+
+{- |
+Module:      MCP.HTTPConformance
+License:     MPL-2.0
+Maintainer:  <matti@dpella.io>, <lobo@dpella.io>
+
+Streamable HTTP (MCP @2025-06-18@) conformance tests, run against both HTTP
+transports: the authenticated 'MCPAPI' and 'simpleHttpApp'.  The tests talk
+to the WAI application through "Network.Wai.Test" directly, which lets one
+test hold a request open (waiting for client input) while another request
+answers it.
+-}
+module MCP.HTTPConformance (httpConformanceSpec) where
+
+import Control.Concurrent (forkIO, threadDelay)
+import Control.Concurrent.MVar
+import Control.Monad (forM_)
+import Control.Monad.Except (throwError)
+import Data.Aeson (Value, encode, object, toJSON, (.=))
+import Data.Aeson qualified as Aeson
+import Data.ByteString qualified as BS
+import Data.ByteString.Lazy qualified as LBS
+import Data.ByteString.Lazy.Char8 qualified as LBSC
+import Data.IntMap qualified as IM
+import Data.Maybe (mapMaybe)
+import Data.Text (Text)
+import MCP.Server
+import MCP.TestServer (
+    TestUser (..),
+    initializeTestState,
+    mb_handler_finalize,
+    mb_handler_init,
+    processHandlers,
+ )
+import MCP.TestUtils (
+    createCallToolRequest,
+    createInitializedNotification,
+    createPingRequest,
+    toRequestId,
+ )
+import Network.HTTP.Types qualified as HTTP
+import Network.Wai (Application, defaultRequest, requestHeaders, requestMethod)
+import Network.Wai.Test (SRequest (..), SResponse (..), runSession, setPath, srequest)
+import Servant (Context (..), Proxy (..), serveWithContext)
+import Servant.Auth.Server qualified as AuthServer
+import Test.Hspec
+
+-- ---------------------------------------------------------------------------
+-- Transports under test
+-- ---------------------------------------------------------------------------
+
+-- | One HTTP transport, built over a given server state.
+data Transport = Transport
+    { transport_name :: String
+    , transport_app :: MVar MCPServerState -> IO (Application, [HTTP.Header])
+    -- ^ The application and the headers that authenticate a request to it
+    }
+
+simpleTransport :: Transport
+simpleTransport =
+    Transport
+        { transport_name = "simple HTTP transport"
+        , transport_app = \st -> pure (simpleHttpApp st, [])
+        }
+
+authTransport :: Transport
+authTransport =
+    Transport
+        { transport_name = "authenticated HTTP transport"
+        , transport_app = \st -> do
+            key <- AuthServer.generateKey
+            let jwt_cfg = AuthServer.defaultJWTSettings key
+                ctx = AuthServer.defaultCookieSettings :. jwt_cfg :. EmptyContext
+                app = serveWithContext (Proxy @MCPAPI) ctx (mcpAPI st)
+            hdrs <- authHeaders jwt_cfg "conformance-user"
+            pure (app, hdrs)
+        }
+
+authHeaders :: AuthServer.JWTSettings -> Text -> IO [HTTP.Header]
+authHeaders jwt_cfg user_id = do
+    token <- AuthServer.makeJWT (TestUser user_id "Test User" "test@example.com") jwt_cfg Nothing
+    case token of
+        Left err -> fail ("failed to create a test JWT: " <> show err)
+        Right tok -> pure [("Authorization", "Bearer " <> LBS.toStrict tok)]
+
+-- ---------------------------------------------------------------------------
+-- Server state with extra tools
+-- ---------------------------------------------------------------------------
+
+{- | The test server's handlers, plus tools that fail with a server error or
+ask the client for input.
+-}
+conformanceHandlers :: ProcessHandlers
+conformanceHandlers =
+    processHandlers{callToolHandler = Just call_tool}
+  where
+    call_tool tool_params@(CallToolParams t_name _) = case t_name of
+        "server-error-tool" -> throwError "something broke"
+        "ask-client-tool" ->
+            pure $
+                ProcessClientInput "elicitation/create" (object ["message" .= ("name?" :: Text)]) $
+                    \answer -> pure $ ProcessSuccess $ toolTextResult [decodeAnswer answer]
+        "ask-client-then-fail-tool" ->
+            pure $
+                ProcessClientInput "elicitation/create" (object ["message" .= ("name?" :: Text)]) $
+                    \_ -> throwError "continuation broke"
+        _ -> case callToolHandler processHandlers of
+            Just h -> h tool_params
+            Nothing -> pure $ ProcessRPCError iNVALID_PARAMS "test server has no tools/call"
+    decodeAnswer v = case Aeson.fromJSON v of
+        Aeson.Success (t :: Text) -> t
+        Aeson.Error _ -> "unexpected answer"
+
+newState :: IO (MVar MCPServerState)
+newState =
+    newMVar $
+        (`withInitialized` True) $
+            initMCPServerState
+                initializeTestState
+                mb_handler_init
+                mb_handler_finalize
+                (ServerCapabilities Nothing Nothing Nothing (Just (ToolsCapability Nothing)) Nothing Nothing)
+                (Implementation "conformance-server" "1.0.0" Nothing)
+                Nothing
+                conformanceHandlers
+  where
+    withInitialized st b = st{mcp_server_initialized = b}
+
+-- ---------------------------------------------------------------------------
+-- Request helpers
+-- ---------------------------------------------------------------------------
+
+-- | Send one request to @path@ and collect the complete response.
+send ::
+    Application -> HTTP.Method -> BS.ByteString -> [HTTP.Header] -> LBS.ByteString -> IO SResponse
+send app req_method path hdrs body =
+    runSession
+        (srequest (SRequest (setPath raw_req path) body))
+        app
+  where
+    raw_req = defaultRequest{requestMethod = req_method, requestHeaders = hdrs}
+
+jsonHeaders :: [HTTP.Header]
+jsonHeaders =
+    [ ("Content-Type", "application/json")
+    , ("Accept", "application/json, text/event-stream")
+    ]
+
+-- | POST a JSON value to @/mcp@ with JSON and SSE accepted.
+postJSON :: Application -> [HTTP.Header] -> Value -> IO SResponse
+postJSON app auth v = send app HTTP.methodPost "/mcp" (jsonHeaders <> auth) (encode v)
+
+statusOf :: SResponse -> Int
+statusOf = HTTP.statusCode . simpleStatus
+
+headerOf :: HTTP.HeaderName -> SResponse -> Maybe BS.ByteString
+headerOf h = lookup h . simpleHeaders
+
+-- | The JSON payloads of the SSE events in a response body.
+sseMessages :: SResponse -> [Value]
+sseMessages resp = mapMaybe payload (splitEvents (simpleBody resp))
+  where
+    splitEvents body
+        | LBS.null body = []
+        | otherwise =
+            let (ev, rest) = breakOn "\n\n" body
+             in ev : splitEvents (LBS.drop 2 rest)
+    breakOn sep s = go 0
+      where
+        go n
+            | n > LBS.length s = (s, LBS.empty)
+            | sep `LBS.isPrefixOf` LBS.drop n s = (LBS.take n s, LBS.drop n s)
+            | otherwise = go (n + 1)
+    payload ev =
+        case filter ("data:" `LBS.isPrefixOf`) (LBSC.lines ev) of
+            [d] -> Aeson.decode (LBS.drop 5 d)
+            _ -> Nothing
+
+-- | The single JSON-RPC error carried by an SSE response.
+sseError :: SResponse -> IO JSONRPCError
+sseError resp = case sseMessages resp of
+    [v] | Aeson.Success e <- Aeson.fromJSON v -> pure e
+    other -> fail ("expected one JSON-RPC error event, got " <> show other)
+
+-- | The JSON-RPC error carried by a plain JSON response body.
+bodyError :: SResponse -> IO JSONRPCError
+bodyError resp = case Aeson.eitherDecode (simpleBody resp) of
+    Right e -> pure e
+    Left err -> fail ("expected a JSON-RPC error body: " <> err <> ", got " <> show (simpleBody resp))
+
+errorCode :: JSONRPCError -> Int
+errorCode (JSONRPCError _ _ (JSONRPCErrorInfo c _ _)) = c
+
+errorId :: JSONRPCError -> RequestId
+errorId (JSONRPCError _ i _) = i
+
+-- | Wait until the server has a pending server-to-client request; return its id.
+awaitPending :: MVar MCPServerState -> IO Int
+awaitPending st = go (200 :: Int)
+  where
+    go 0 = fail "no pending server-to-client request appeared"
+    go n = do
+        pending_map <- mcp_pending_responses <$> readMVar st
+        case IM.keys pending_map of
+            (k : _) -> pure k
+            [] -> threadDelay 5000 >> go (n - 1)
+
+-- ---------------------------------------------------------------------------
+-- Specs
+-- ---------------------------------------------------------------------------
+
+httpConformanceSpec :: Spec
+httpConformanceSpec = describe "Streamable HTTP conformance (2025-06-18)" $ do
+    forM_ [authTransport, simpleTransport] transportSpec
+    authOnlySpec
+
+-- | Builds a fresh state and application for each test.
+withTransport :: Transport -> ((Application, [HTTP.Header], MVar MCPServerState) -> IO a) -> IO a
+withTransport t k = do
+    st <- newState
+    (app, auth) <- transport_app t st
+    k (app, auth, st)
+
+transportSpec :: Transport -> Spec
+transportSpec t = describe (transport_name t) $ around (withTransport t) $ do
+    describe "POST with a request" $ do
+        it "answers with 200 and one SSE event, framed as before" $ \(app, auth, _) -> do
+            resp <- postJSON app auth (toJSON createPingRequest)
+            statusOf resp `shouldBe` 200
+            headerOf "Content-Type" resp `shouldBe` Just "text/event-stream"
+            let expected =
+                    ResponseMessage $
+                        JSONRPCResponse rPC_VERSION (toRequestId (1 :: Int)) (object [])
+            simpleBody resp
+                `shouldBe` "event: message\ndata:" <> encode (toJSON expected) <> "\n\n"
+
+        it "turns a server error into a JSON-RPC internal error (-32603)" $ \(app, auth, _) -> do
+            resp <- postJSON app auth (toJSON $ createCallToolRequest 7 "server-error-tool" [])
+            statusOf resp `shouldBe` 200
+            err <- sseError resp
+            errorCode err `shouldBe` iNTERNAL_ERROR
+            errorId err `shouldBe` toRequestId (7 :: Int)
+
+        it "answers 406 when Accept excludes text/event-stream" $ \(app, auth, _) -> do
+            let hdrs = [("Content-Type", "application/json"), ("Accept", "application/json")]
+            resp <- send app HTTP.methodPost "/mcp" (hdrs <> auth) (encode createPingRequest)
+            statusOf resp `shouldBe` 406
+
+        it "accepts a request without an Accept header" $ \(app, auth, _) -> do
+            let hdrs = [("Content-Type", "application/json")]
+            resp <- send app HTTP.methodPost "/mcp" (hdrs <> auth) (encode createPingRequest)
+            statusOf resp `shouldBe` 200
+
+    describe "POST with a notification or response" $ do
+        it "answers a notification with 202 and no body" $ \(app, auth, _) -> do
+            resp <- postJSON app auth (toJSON createInitializedNotification)
+            statusOf resp `shouldBe` 202
+            simpleBody resp `shouldBe` ""
+
+        it "answers a client error message with 202 and no body" $ \(app, auth, _) -> do
+            let err =
+                    JSONRPCError rPC_VERSION (toRequestId (1 :: Int)) $
+                        JSONRPCErrorInfo (-1) "declined" Nothing
+            resp <- postJSON app auth (toJSON err)
+            statusOf resp `shouldBe` 202
+            simpleBody resp `shouldBe` ""
+
+        it "answers a response nobody waits for with 400 and an id-less JSON-RPC error" $ \(app, auth, _) -> do
+            let r = JSONRPCResponse rPC_VERSION (toRequestId (42 :: Int)) (toJSON ("x" :: Text))
+            resp <- postJSON app auth (toJSON r)
+            statusOf resp `shouldBe` 400
+            err <- bodyError resp
+            errorCode err `shouldBe` iNVALID_REQUEST
+            errorId err `shouldBe` RequestId Aeson.Null
+
+        it "delivers a client response to the waiting request and answers it with 202" $
+            \(app, auth, st) -> do
+                result_var <- newEmptyMVar
+                _ <- forkIO $ do
+                    r <- postJSON app auth (toJSON $ createCallToolRequest 9 "ask-client-tool" [])
+                    putMVar result_var r
+                pending_id <- awaitPending st
+                let answer = JSONRPCResponse rPC_VERSION (toRequestId pending_id) (toJSON ("Ada" :: Text))
+                ack <- postJSON app auth (toJSON answer)
+                statusOf ack `shouldBe` 202
+                simpleBody ack `shouldBe` ""
+                resp <- takeMVar result_var
+                statusOf resp `shouldBe` 200
+                case sseMessages resp of
+                    [server_req, final] -> do
+                        Aeson.fromJSON server_req
+                            `shouldBe` Aeson.Success
+                                ( JSONRPCRequest
+                                    rPC_VERSION
+                                    (toRequestId pending_id)
+                                    "elicitation/create"
+                                    (object ["message" .= ("name?" :: Text)])
+                                )
+                        case Aeson.fromJSON final of
+                            Aeson.Success (JSONRPCResponse _ rid res) -> do
+                                rid `shouldBe` toRequestId (9 :: Int)
+                                Aeson.fromJSON res `shouldBe` Aeson.Success (toolTextResult ["Ada"])
+                            Aeson.Error e -> expectationFailure e
+                    other -> expectationFailure ("expected two SSE events, got " <> show other)
+                IM.null . mcp_pending_responses <$> readMVar st `shouldReturn` True
+
+        it "ends the stream with -32603 when the continuation fails" $ \(app, auth, st) -> do
+            result_var <- newEmptyMVar
+            _ <- forkIO $ do
+                r <- postJSON app auth (toJSON $ createCallToolRequest 10 "ask-client-then-fail-tool" [])
+                putMVar result_var r
+            pending_id <- awaitPending st
+            let answer = JSONRPCResponse rPC_VERSION (toRequestId pending_id) (object [])
+            ack <- postJSON app auth (toJSON answer)
+            statusOf ack `shouldBe` 202
+            resp <- takeMVar result_var
+            case sseMessages resp of
+                [_, final] -> case Aeson.fromJSON final of
+                    Aeson.Success err -> do
+                        errorCode err `shouldBe` iNTERNAL_ERROR
+                        errorId err `shouldBe` toRequestId (10 :: Int)
+                    Aeson.Error e -> expectationFailure e
+                other -> expectationFailure ("expected two SSE events, got " <> show other)
+
+    describe "malformed POST bodies" $ do
+        it "answers a body that is not JSON with 400 and -32700" $ \(app, auth, _) -> do
+            resp <- send app HTTP.methodPost "/mcp" (jsonHeaders <> auth) "{not json"
+            statusOf resp `shouldBe` 400
+            headerOf "Content-Type" resp `shouldBe` Just "application/json"
+            err <- bodyError resp
+            errorCode err `shouldBe` pARSE_ERROR
+            errorId err `shouldBe` RequestId Aeson.Null
+
+        it "answers an empty body with 400 and -32700" $ \(app, auth, _) -> do
+            resp <- send app HTTP.methodPost "/mcp" (jsonHeaders <> auth) ""
+            statusOf resp `shouldBe` 400
+            errorCode <$> bodyError resp `shouldReturn` pARSE_ERROR
+
+        it "answers JSON that is not a JSON-RPC message with 400 and -32600" $ \(app, auth, _) -> do
+            forM_ [object ["foo" .= (1 :: Int)], toJSON [createPingRequest]] $ \v -> do
+                resp <- postJSON app auth v
+                statusOf resp `shouldBe` 400
+                errorCode <$> bodyError resp `shouldReturn` iNVALID_REQUEST
+
+        it "answers a request with a wrong jsonrpc version with 400 and -32600" $ \(app, auth, _) -> do
+            let req =
+                    object
+                        ["jsonrpc" .= ("1.0" :: Text), "id" .= (3 :: Int), "method" .= ("ping" :: Text)]
+            resp <- postJSON app auth req
+            statusOf resp `shouldBe` 400
+            err <- bodyError resp
+            errorCode err `shouldBe` iNVALID_REQUEST
+            errorId err `shouldBe` toRequestId (3 :: Int)
+
+        it "answers a request with an object id with 400 and -32600" $ \(app, auth, _) -> do
+            let req =
+                    object
+                        ["jsonrpc" .= ("2.0" :: Text), "id" .= object [], "method" .= ("ping" :: Text)]
+            resp <- postJSON app auth req
+            statusOf resp `shouldBe` 400
+            errorCode <$> bodyError resp `shouldReturn` iNVALID_REQUEST
+
+        it "answers a wrong Content-Type with 415" $ \(app, auth, _) -> do
+            let hdrs = ("Content-Type", "text/plain") : auth
+            resp <- send app HTTP.methodPost "/mcp" hdrs (encode createPingRequest)
+            statusOf resp `shouldBe` 415
+
+        it "answers a missing Content-Type with 415" $ \(app, auth, _) -> do
+            resp <- send app HTTP.methodPost "/mcp" auth (encode createPingRequest)
+            statusOf resp `shouldBe` 415
+
+        it "accepts application/json with parameters" $ \(app, auth, _) -> do
+            let hdrs = [("Content-Type", "application/json; charset=utf-8")]
+            resp <- send app HTTP.methodPost "/mcp" (hdrs <> auth) (encode createPingRequest)
+            statusOf resp `shouldBe` 200
+
+    describe "other methods and paths" $ do
+        it "answers GET with 405 and Allow: POST" $ \(app, auth, _) -> do
+            resp <- send app HTTP.methodGet "/mcp" (("Accept", "text/event-stream") : auth) ""
+            statusOf resp `shouldBe` 405
+            headerOf "Allow" resp `shouldBe` Just "POST"
+
+        it "answers DELETE, PUT and PATCH with 405 and Allow: POST" $ \(app, auth, _) ->
+            forM_ [HTTP.methodDelete, HTTP.methodPut, HTTP.methodPatch] $ \m -> do
+                resp <- send app m "/mcp" (jsonHeaders <> auth) ""
+                statusOf resp `shouldBe` 405
+                headerOf "Allow" resp `shouldBe` Just "POST"
+
+        it "answers a path below /mcp with 404" $ \(app, auth, _) -> do
+            resp <- send app HTTP.methodPost "/mcp/other" (jsonHeaders <> auth) (encode createPingRequest)
+            statusOf resp `shouldBe` 404
+
+-- | Behaviour that only the authenticated transport has.
+authOnlySpec :: Spec
+authOnlySpec = describe "authenticated HTTP transport, unauthenticated requests" $
+    around (withTransport authTransport) $ do
+        it "answers every method with 401 before looking at method or body" $ \(app, _, _) ->
+            forM_ [HTTP.methodPost, HTTP.methodPut, HTTP.methodDelete, HTTP.methodPatch] $ \m -> do
+                resp <- send app m "/mcp" [("Content-Type", "text/plain")] "garbage"
+                statusOf resp `shouldBe` 401
+                simpleBody resp `shouldBe` encode (object ["error" .= ("Authentication error" :: Text)])
+
+        it "answers GET with 401 and the plain-text body, not 405" $ \(app, _, _) -> do
+            resp <- send app HTTP.methodGet "/mcp" [] ""
+            statusOf resp `shouldBe` 401
+            simpleBody resp `shouldBe` "Authentication error"
+
+        it "answers an invalid token with 401" $ \(app, _, _) -> do
+            resp <- postJSON app [("Authorization", "Bearer not-a-token")] (toJSON createPingRequest)
+            statusOf resp `shouldBe` 401
