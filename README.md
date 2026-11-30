@@ -6,7 +6,7 @@
 A complete implementation of the [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) for Haskell, split into two packages:
 
 - **`mcp-types`** — Pure protocol types with minimal dependencies (aeson, base, containers, text)
-- **`mcp`** — Servant-based HTTP server with JWT authentication
+- **`mcp`** — Servant-based server (HTTP with pluggable `servant-auth` authentication, e.g. JWT; unauthenticated HTTP; stdio)
 
 ## Overview
 
@@ -18,7 +18,7 @@ This repository provides a type-safe implementation of the Model Context Protoco
 - **Complete MCP Protocol Implementation**: All MCP message types, requests, responses, and notifications
 - **Type-Safe Design**: Full Haskell type system integration with automatic JSON serialization via Aeson
 - **HTTP Transport**: Servant-based HTTP server with streaming SSE responses
-- **JWT Authentication**: Secure authentication via `servant-auth-server`
+- **Pluggable Authentication**: `servant-auth-server` schemes chosen via the `MCPAuth` type family (e.g. JWT)
 - **Extensible Server Interface**: Configurable handler framework for implementing custom MCP servers
 - **Tool Framework**: Helper functions for defining tools with input validation and structured results
 
@@ -38,7 +38,7 @@ Core protocol types with minimal dependencies — suitable for building clients 
 
 Servant-based server implementation. Re-exports `MCP.Protocol` and `MCP.Types` for convenience.
 
-- **`MCP.Server`**: Core server infrastructure with `MCPServerT` monad transformer, `ProcessHandlers` record, `ToolHandler` framework, JWT-authenticated Servant API, server state management and request routing
+- **`MCP.Server`**: Core server infrastructure with `MCPServerT` monad transformer, `ProcessHandlers` record, `ToolHandler` framework, authenticated Servant API (scheme chosen via `MCPAuth`), server state management and request routing
 
 For OAuth 2.0 authorization in MCP clients, see [`oauth2-server`](https://hackage.haskell.org/package/oauth2-server).
 
@@ -97,10 +97,14 @@ This project targets GHC 9.12 (see `cabal.project`).
 
 import Control.Concurrent.MVar (newMVar)
 import MCP.Server
+import Servant.Auth.Server (JWT)
 
 -- Define your handler state and user types
 type instance MCPHandlerState = ()
 type instance MCPHandlerUser  = MyUser
+
+-- Choose the servant-auth scheme(s) of the authenticated HTTP transport
+type instance MCPAuth = '[JWT]
 
 -- Create server state with capabilities
 mkServerState :: IO (MVar MCPServerState)
@@ -124,6 +128,43 @@ myTools =
       return $ ProcessSuccess $ toolTextResult ["Hello!"]
   ]
 ```
+
+### Choosing the authentication scheme (`MCPAuth`)
+
+The authenticated HTTP transport (`MCPAPI` / `mcpAPI`) takes its
+`servant-auth` scheme list from the `MCPAuth` type family, and the library
+ships no instance for it. An application that serves `MCPAPI` **must**
+provide exactly one `type instance MCPAuth = ...`; without it the call to
+`serveWithContext` fails to compile with
+`No instance for 'AreAuths MCPAuth ...'`.
+
+For JWT bearer tokens (what the library hard-coded before `MCPAuth` existed),
+use `'[JWT]` as above. `MyUser` then needs `ToJWT` / `FromJWT` instances
+(their defaults go through `ToJSON` / `FromJSON`), and the Servant context
+carries the cookie and JWT settings:
+
+```haskell
+import qualified Network.Wai.Handler.Warp as Warp
+import Servant (Context (..), Proxy (..), serveWithContext)
+import qualified Servant.Auth.Server as AuthServer
+
+instance AuthServer.ToJWT MyUser
+instance AuthServer.FromJWT MyUser
+
+main :: IO ()
+main = do
+  state_var <- mkServerState
+  key <- AuthServer.generateKey
+  let ctx = AuthServer.defaultCookieSettings
+              :. AuthServer.defaultJWTSettings key
+              :. EmptyContext
+  Warp.run 8080 $ serveWithContext (Proxy :: Proxy MCPAPI) ctx (mcpAPI state_var)
+```
+
+Any other scheme with a `servant-auth-server` `IsAuth` instance (for example
+an opaque-token lookup) can be listed instead, with its settings in the
+context. The stdio transport and `simpleHttpApp` do not use `MCPAuth` and
+need no instance.
 
 ## Example Server
 
@@ -183,7 +224,7 @@ mcp-server/               # Server implementation package
 │   ├── Server.hs            # Re-exports Common, HTTP, and Stdio
 │   └── Server/
 │       ├── Common.hs        # Types, state, request routing, tool helpers
-│       ├── HTTP.hs          # Servant-based HTTP transport with JWT auth
+│       ├── HTTP.hs          # Servant-based HTTP transports (MCPAuth-authenticated and simple)
 │       └── Stdio.hs         # Stdio transport
 ├── test/
 │   ├── Main.hs              # Test entry point

@@ -1,5 +1,36 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- **Breaking**: the authentication scheme of the authenticated HTTP transport
+  (`MCPAPI` / `mcpAPI`) is no longer hard-coded to JWT. `MCPAPI` now uses
+  `Auth MCPAuth MCPHandlerUser`, where `MCPAuth :: [Type]` is a new open type
+  family exported from `MCP.Server.Common` (and `MCP.Server`). The library
+  provides no instance, so any scheme with a `servant-auth-server` `IsAuth`
+  instance can be plugged in (for example an opaque-token lookup).
+
+### Fixed
+- The test suite and the example server compile again: both now declare
+  `type instance MCPAuth = '[JWT]`.
+- Documentation (READMEs, haddocks, package description) describes `MCPAuth`
+  and no longer refers to the HTTP transport as JWT-only or to the
+  nonexistent module `MCP.Server.SimpleHTTP`.
+
+### Migration
+- Applications serving `MCPAPI` must add exactly one instance. To keep the
+  previous JWT behaviour (with `DataKinds` and `TypeFamilies` enabled):
+
+  ```haskell
+  import Servant.Auth.Server (JWT)
+
+  type instance MCPAuth = '[JWT]
+  ```
+
+  Without it, `serveWithContext (Proxy @MCPAPI) ...` fails to compile with
+  `No instance for 'AreAuths MCPAuth ...'`. Applications that only use the
+  stdio transport or `simpleHttpApp` need no instance.
+
 ## 0.3.2.0
 
 ### Fixed

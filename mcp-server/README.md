@@ -15,10 +15,10 @@ Implements MCP protocol version **2025-06-18**. Re-exports the core protocol typ
 - **`MCP.Server.Common`** — Transport-agnostic core: types, state management,
   request routing, `ProcessHandlers`, `ToolHandler` framework.
 - **`MCP.Server.HTTP`** — Servant-based HTTP transports with streaming SSE
-  responses at the `/mcp` endpoint.  Provides both a JWT-authenticated API
-  (`MCPAPI` / `mcpAPI`) and a simple unauthenticated API
-  (`SimpleHTTPAPI` / `simpleHttpApp`) for local development or use behind a
-  reverse proxy.
+  responses at the `/mcp` endpoint.  Provides both an authenticated API
+  (`MCPAPI` / `mcpAPI`, scheme chosen via the `MCPAuth` type family, e.g.
+  JWT) and a simple unauthenticated API (`SimpleHTTPAPI` / `simpleHttpApp`)
+  for local development or use behind a reverse proxy.
 - **`MCP.Server.Stdio`** — Stdio transport reading/writing JSON-RPC messages
   line-by-line, suitable for subprocess-based integrations.
 
@@ -46,10 +46,14 @@ If you only need the protocol types (e.g. for a client), depend on
 
 import Control.Concurrent.MVar (newMVar)
 import MCP.Server
+import Servant.Auth.Server (JWT)
 
 -- Define your handler state and user types
 type instance MCPHandlerState = ()
 type instance MCPHandlerUser  = MyUser
+
+-- Choose the servant-auth scheme(s) of the authenticated HTTP transport
+type instance MCPAuth = '[JWT]
 
 -- Create server state with capabilities
 mkServerState :: IO (MVar MCPServerState)
@@ -74,13 +78,52 @@ myTools =
   ]
 ```
 
+### Choosing the authentication scheme (`MCPAuth`)
+
+The authenticated HTTP transport (`MCPAPI` / `mcpAPI`) takes its
+`servant-auth` scheme list from the `MCPAuth` type family, and the library
+ships no instance for it. An application that serves `MCPAPI` **must**
+provide exactly one `type instance MCPAuth = ...`; without it the call to
+`serveWithContext` fails to compile with
+`No instance for 'AreAuths MCPAuth ...'`.
+
+For JWT bearer tokens (what the library hard-coded before `MCPAuth` existed),
+use `'[JWT]` as above. `MyUser` then needs `ToJWT` / `FromJWT` instances
+(their defaults go through `ToJSON` / `FromJSON`), and the Servant context
+carries the cookie and JWT settings:
+
+```haskell
+import qualified Network.Wai.Handler.Warp as Warp
+import Servant (Context (..), Proxy (..), serveWithContext)
+import qualified Servant.Auth.Server as AuthServer
+
+instance AuthServer.ToJWT MyUser
+instance AuthServer.FromJWT MyUser
+
+main :: IO ()
+main = do
+  state_var <- mkServerState
+  key <- AuthServer.generateKey
+  let ctx = AuthServer.defaultCookieSettings
+              :. AuthServer.defaultJWTSettings key
+              :. EmptyContext
+  Warp.run 8080 $ serveWithContext (Proxy :: Proxy MCPAPI) ctx (mcpAPI state_var)
+```
+
+Any other scheme with a `servant-auth-server` `IsAuth` instance (for example
+an opaque-token lookup) can be listed instead, with its settings in the
+context. The stdio transport and `simpleHttpApp` do not use `MCPAuth` and
+need no instance.
+
 A fully documented example server lives in
 [`mcp-server/example/`](https://github.com/DPella/mcp/tree/main/mcp-server/example).
 
 ## Features
 
-- **Three transports**: HTTP with JWT auth, simple unauthenticated HTTP, and stdio
-- **JWT authentication** via `servant-auth-server` (authenticated HTTP transport)
+- **Three transports**: authenticated HTTP, simple unauthenticated HTTP, and stdio
+- **Pluggable authentication** via `servant-auth-server` (authenticated HTTP
+  transport); the application picks the scheme with `type instance MCPAuth = ...`,
+  e.g. `'[JWT]`
 - **Simple HTTP** for local development or behind a reverse proxy (`simpleHttpApp`)
 - **Extensible handler framework**: `ProcessHandlers` record with optional
   handlers for each MCP method
