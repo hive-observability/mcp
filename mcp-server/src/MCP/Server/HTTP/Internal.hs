@@ -367,7 +367,11 @@ The HTTP transports have no sessions, so requests are not gated on
 has sent @initialize@ (see 'processMethod').  The flag is still set by a
 legacy @initialize@ and still decides when @mcp_handler_init@ runs; modern
 requests neither read nor change it, nor run @mcp_handler_init@.
-@mcp_handler_finalize@ runs after every request of either era.
+@mcp_handler_finalize@ runs after every request of either era that reached
+the handlers; a request rejected during validation (a @4xx@ answer before
+any handler ran) does not run it.  The debug output on stdout (requests
+and responses, when 'mcp_log_level' is @Debug@) follows the process-wide
+log level for both eras.
 -}
 handleMCPHTTPRequest ::
     MVar MCPServerState ->

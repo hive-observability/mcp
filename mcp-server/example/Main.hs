@@ -46,8 +46,9 @@ This single-file example covers every major capability of the library:
 * __Prompts__ — a @summarize@ prompt with a required @text@ argument, returning
   a multi-message conversation.
 * __Completions__ — auto-complete suggestions for prompt argument values.
-* __Logging__ — the server declares @LoggingCapability@ and supports
-  @logging\/setLevel@.
+* __Logging__ — legacy clients may call @logging\/setLevel@, which the
+  library answers; as the library sends no log notifications, the server
+  does not declare the @logging@ capability.
 * __Lifecycle hooks__ — @handleInit@ and @handleFinalize@ show how to run
   setup\/teardown logic around each session and request.
 * __Server instructions__ — a free-text string sent to clients on
@@ -490,15 +491,17 @@ greetingsExtension _ _ = return Nothing
 --
 -- The client receives these during the @initialize@ handshake so it knows
 -- which methods are available.  Setting a capability to 'Nothing' means the
--- server does not support it; setting @listChanged = Just True@ advertises
--- that the server may send @notifications\/tools\/list_changed@ at runtime.
+-- server does not support it.  The library sends neither change
+-- notifications nor log messages, so the example declares no
+-- @listChanged@ and no @logging@ capability: a server should only
+-- advertise what it honours.
 exampleCapabilities :: ServerCapabilities
 exampleCapabilities =
     ServerCapabilities
-        { logging = Just LoggingCapability
+        { logging = Nothing
         , prompts = Just PromptsCapability{listChanged = Nothing}
         , resources = Just ResourcesCapability{listChanged = Nothing, subscribe = Nothing}
-        , tools = Just ToolsCapability{listChanged = Just True}
+        , tools = Just ToolsCapability{listChanged = Nothing}
         , completions = Just CompletionsCapability
         , experimental = Nothing
         , -- MCP extensions (revision 2026-07-28), keyed by identifier, each

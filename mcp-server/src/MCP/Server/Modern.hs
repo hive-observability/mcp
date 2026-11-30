@@ -11,9 +11,12 @@ The stateless protocol revision @2026-07-28@ (the 'ModernEra'), as far as
 it does not depend on the transport.  Both transports serve it next to the
 session-based revision @2025-06-18@ (the 'LegacyEra') and use this module
 for the parts they share; HTTP adds the header checks of the Streamable
-HTTP transport (see "MCP.Server.HTTP.Internal").  Applications do not need
-it to serve the new revision; it is exposed for tests and for transports
-built outside the library.
+HTTP transport (see "MCP.Server.HTTP.Internal").
+
+__This is an internal interface and may change in any release without
+notice.__  Applications use "MCP.Server" (which does not re-export this
+module); serving the new revision needs nothing from here.  It is exposed
+for tests and for transports built outside the library.
 
 = Telling the eras apart
 
@@ -29,12 +32,16 @@ with it instead of being taken for a legacy one.
 = What a modern request sees
 
 * Nothing another request left behind: the initialization flag, the client
-  capabilities and protocol version stored by a legacy @initialize@, the
-  log level set with @logging\/setLevel@, and the @mcp_handler_init@ hook
-  are neither read nor changed.  The request context ('getRequestContext')
-  is built from the request's own @_meta@ ('modernRequestContext').
-  The handler state ('mcp_handler_state') is shared by every request, as
-  before; @mcp_handler_finalize@ still runs after each request.
+  capabilities and protocol version stored by a legacy @initialize@, and the
+  @mcp_handler_init@ hook are neither read nor changed, and the log level
+  set with @logging\/setLevel@ is not changed and does not affect the
+  protocol.  (The HTTP transport's own debug output on stdout still follows
+  the process-wide 'mcp_log_level', for both eras.)  The request context
+  ('getRequestContext') is built from the request's own @_meta@
+  ('modernRequestContext').  The handler state ('mcp_handler_state') is
+  shared by every request, as before; @mcp_handler_finalize@ runs after
+  every request that reached the handlers (one rejected while its @_meta@
+  or headers are validated does not run it), on HTTP and stdio alike.
 * @initialize@, @ping@, @logging\/setLevel@, @resources\/subscribe@ and
   @resources\/unsubscribe@ do not exist ('removedInModernEra'): @-32601@.
 * @server\/discover@ is answered by the library ('discoverResult').
