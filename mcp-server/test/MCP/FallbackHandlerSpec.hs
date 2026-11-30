@@ -18,7 +18,9 @@ initialization gate on stdio; and not shadowing built-in methods.
 -}
 module MCP.FallbackHandlerSpec (fallbackHandlerSpec) where
 
-import Control.Concurrent.MVar (MVar, readMVar)
+import Control.Concurrent (forkIO)
+import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, readMVar, takeMVar)
+import Data.IntMap qualified as IM
 import Control.Monad (forM_)
 import Control.Monad.Except (throwError)
 import Control.Monad.IO.Class (liftIO)
@@ -30,6 +32,7 @@ import Data.Text (Text)
 import MCP.HTTPConformance (
     Transport (..),
     authTransport,
+    awaitPending,
     errorCode,
     errorId,
     jsonHeaders,
@@ -41,6 +44,7 @@ import MCP.HTTPConformance (
  )
 import MCP.RequestContextSpec (Observation, httpState, observe, stdioState)
 import MCP.Server
+import Data.ByteString.Char8 qualified as BS
 import MCP.StdioIntegration (initializeServer, recvError, recvResponse, sendMsg, withStdioServerState)
 import MCP.TestServer (TestUser (..), processHandlers)
 import MCP.TestUtils (createListToolsRequest, createPingRequest, toRequestId)
@@ -76,6 +80,13 @@ fallback r mthd req_params = do
             observe (rec_seen r)
             pure $ Just $ ProcessSuccess $ object []
         "resources/subscribe" -> pure $ Just $ ProcessSuccess $ object ["via" .= ("fallback" :: Text)]
+        "skills/ask" ->
+            pure $
+                Just $
+                    ProcessClientInput "elicitation/create" (object ["message" .= ("which?" :: Text)]) $
+                        \answer -> do
+                            observe (rec_seen r)
+                            pure $ ProcessSuccess $ object ["answer" .= answer]
         _ -> pure Nothing
 
 -- | A result with @_meta@, to show it is post-processed like built-in results.
@@ -183,7 +194,54 @@ httpSpec t = describe (transport_name t) $ around (withFallbackTransport t) $ do
         (_, res) <- sseResult (sseMessages resp)
         res `shouldBe` object ["via" .= ("fallback" :: Text)]
         readIORef (rec_calls r) `shouldReturn` [("resources/subscribe", req_params)]
+
+    it "can ask the client for input; the continuation sees the request context" $
+        \(app, auth, st, r) -> do
+            result_var <- newEmptyMVar
+            _ <- forkIO $ do
+                resp <- postJSON app (auth <> [versionHdr]) (request 8 "skills/ask" (object []))
+                putMVar result_var resp
+            pending_id <- awaitPending st
+            let answer = JSONRPCResponse rPC_VERSION (toRequestId pending_id) (toJSON ("deploy" :: Text))
+            ack <- postJSON app auth (toJSON answer)
+            statusOf ack `shouldBe` 202
+            resp <- takeMVar result_var
+            case sseMessages resp of
+                [_, final]
+                    | Aeson.Success (JSONRPCResponse _ rid res) <- Aeson.fromJSON final -> do
+                        rid `shouldBe` toRequestId (8 :: Int)
+                        res `shouldBe` object ["answer" .= ("deploy" :: Text)]
+                other -> expectationFailure ("expected two SSE events, got " <> show other)
+            obs <- readIORef (rec_seen r)
+            fmap fst obs `shouldBe` [expectedUser]
+            fmap (fmap request_protocol_version . snd) obs `shouldBe` [Just (Just "2025-06-18")]
+            s <- readMVar st
+            mcp_request_context s `shouldBe` Nothing
+            IM.null (mcp_pending_responses s) `shouldBe` True
+
+    it "ends a ProcessClientInput it returned with the client's error" $ \(app, auth, st, r) -> do
+        result_var <- newEmptyMVar
+        _ <- forkIO $ do
+            resp <- postJSON app auth (request 9 "skills/ask" (object []))
+            putMVar result_var resp
+        pending_id <- awaitPending st
+        let client_err = JSONRPCErrorInfo (-1) "user declined" Nothing
+        ack <- postJSON app auth (toJSON (JSONRPCError rPC_VERSION (toRequestId pending_id) client_err))
+        statusOf ack `shouldBe` 202
+        resp <- takeMVar result_var
+        case sseMessages resp of
+            [_, final] | Aeson.Success err <- Aeson.fromJSON final -> do
+                errorId err `shouldBe` toRequestId (9 :: Int)
+                err `shouldBe` JSONRPCError rPC_VERSION (toRequestId (9 :: Int)) (clientInputErrorInfo "elicitation/create" client_err)
+            other -> expectationFailure ("expected two SSE events, got " <> show other)
+        -- The continuation never ran, and nothing is left behind.
+        readIORef (rec_seen r) `shouldReturn` []
+        s <- readMVar st
+        mcp_request_context s `shouldBe` Nothing
+        mcp_current_user s `shouldBe` Nothing
+        IM.null (mcp_pending_responses s) `shouldBe` True
   where
+    versionHdr = ("MCP-Protocol-Version", "2025-06-18")
     expectedUser
         | transport_name t == transport_name authTransport =
             Just (TestUser "conformance-user" "Test User" "test@example.com")
@@ -228,6 +286,34 @@ stdioSpec = describe "stdio transport" $ do
             fmap fst obs `shouldBe` [Nothing]
             fmap (fmap request_protocol_version . snd) obs `shouldBe` [Just (Just pROTOCOL_VERSION)]
             fmap (fmap request_era . snd) obs `shouldBe` [Just LegacyEra]
+
+    it "can ask the client for input, answered with a result or an error" $ do
+        r <- newRecorder
+        withStdioServerState (stdioState (handlersWith r)) $ \(h_read, h_write) -> do
+            initializeServer h_read h_write
+            -- Answered with a result: the continuation runs with the context.
+            sendMsg h_write (request 2 "skills/ask" (object []))
+            JSONRPCRequest _ ask_id _ _ <- recvRequest h_read
+            sendMsg h_write (JSONRPCResponse rPC_VERSION ask_id (toJSON ("deploy" :: Text)))
+            JSONRPCResponse _ _ res <- recvResponse h_read
+            res `shouldBe` object ["answer" .= ("deploy" :: Text)]
+            obs <- readIORef (rec_seen r)
+            fmap (fmap request_protocol_version . snd) obs `shouldBe` [Just (Just pROTOCOL_VERSION)]
+            -- Answered with an error: the request ends with it.
+            sendMsg h_write (request 3 "skills/ask" (object []))
+            JSONRPCRequest _ ask_id' _ _ <- recvRequest h_read
+            let client_err = JSONRPCErrorInfo (-1) "user declined" Nothing
+            sendMsg h_write (JSONRPCError rPC_VERSION ask_id' client_err)
+            JSONRPCError _ rid err <- recvError h_read
+            rid `shouldBe` toRequestId (3 :: Int)
+            err `shouldBe` clientInputErrorInfo "elicitation/create" client_err
+            length <$> readIORef (rec_seen r) `shouldReturn` 1
+  where
+    recvRequest h = do
+        line <- BS.hGetLine h
+        case Aeson.eitherDecodeStrict' line of
+            Right req -> pure req
+            Left err -> fail ("expected a server-to-client request: " <> err)
 
 -- | 'processMethod' called directly.
 directSpec :: Spec

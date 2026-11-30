@@ -28,10 +28,14 @@ The core implements the Streamable HTTP transport of MCP revision
   an SSE stream carrying the response (preceded by any server-to-client
   request a handler makes through 'ProcessClientInput').  Requests are not
   gated on @initialize@ (there are no sessions to tie it to).
-* @POST@ with a JSON-RPC notification or response: @202 Accepted@, no body.
+* @POST@ with a JSON-RPC notification, or with a response or error that
+  answers a pending server-to-client request: @202 Accepted@, no body.  A
+  response or error that no request waits for: @400@ with JSON-RPC error
+  @-32600@ and no id.
 * A body that is not JSON: @400@ with JSON-RPC error @-32700@; JSON that is
-  not a single JSON-RPC message, or a request with a wrong @jsonrpc@ version
-  or an invalid @id@: @400@ with JSON-RPC error @-32600@.
+  not a single JSON-RPC message, any message with a @jsonrpc@ version other
+  than @2.0@, or a request with an invalid @id@: @400@ with JSON-RPC error
+  @-32600@.
 * A @Content-Type@ other than @application\/json@: @415@.  An @Accept@
   header that excludes @text\/event-stream@ on a request: @406@.
 * Any method but @POST@: @405@ with @Allow: POST@ (no standalone SSE stream
@@ -65,6 +69,7 @@ module MCP.Server.HTTP.Internal (
 ) where
 
 import Control.Concurrent.MVar
+import Control.Exception (finally, mask, uninterruptibleMask_)
 import Control.Monad (when)
 import Control.Monad.Except
 import Control.Monad.State.Lazy
@@ -146,8 +151,10 @@ data MCPHTTPRequest = MCPHTTPRequest
     -- ^ Request method, e.g. @POST@
     , mcp_http_headers :: RequestHeaders
     -- ^ All request headers
-    , mcp_http_body :: BSL.ByteString
-    -- ^ The complete request body
+    , mcp_http_body :: IO BSL.ByteString
+    -- ^ Reads the complete request body.  The core runs it at most once, and
+    -- only after the @Origin@, method and @Content-Type@ checks have passed,
+    -- so the body of a rejected request is never read into memory.
     }
 
 -- | The complete HTTP response the core chose for a request.
@@ -180,6 +187,20 @@ data MCPEventStream
       EventYield JSONRPCMessage MCPEventStream
     | -- | Run an action (e.g. wait for the client's answer), then continue
       EventAwait (IO MCPEventStream)
+    | {- | Run an action that acquires something (e.g. registers a pending
+      server-to-client request) and returns the rest of the stream together
+      with a release action.  The action runs with asynchronous exceptions
+      masked, and the release action runs when the rest of the stream ends,
+      normally or because the thread serving the stream received an
+      exception (for example a failed write, or the thread being killed).
+
+      Known limitation: under Warp, a client that silently disconnects while
+      the stream waits (neither reading nor writing) is not detected, so no
+      exception arrives and the release action does not run until the wait
+      ends.  Detecting that would need a wait timeout or keep-alive writes,
+      which this module does not provide.
+      -}
+      EventScoped (IO (MCPEventStream, IO ()))
 
 -- ---------------------------------------------------------------------------
 -- WAI glue
@@ -190,7 +211,8 @@ data MCPEventStream
 Expects the request's 'Wai.pathInfo' to be what is left after the endpoint
 path (Servant's t'Servant.API.Raw' strips @mcp@): an empty path (or a single
 trailing slash) is the endpoint itself, anything else is answered with
-@404@.  The request body is read completely before the core runs.
+@404@.  The core reads the request body only when the request has passed
+the checks that do not need it (see 'handleMCPHTTPRequest').
 
 When @mb_user@ is @'Just' user@, the server calls @mcp_handler_init user@
 on an @initialize@ request while 'mcp_server_initialized' is still unset
@@ -207,13 +229,12 @@ mcpHTTPApplication state_var mb_user wai_req respond
     | not (endpointPath (Wai.pathInfo wai_req)) =
         respond $ Wai.responseLBS status404 [] ""
     | otherwise = do
-        body <- Wai.strictRequestBody wai_req
         resp <-
             handleMCPHTTPRequest state_var mb_user $
                 MCPHTTPRequest
                     { mcp_http_method = Wai.requestMethod wai_req
                     , mcp_http_headers = Wai.requestHeaders wai_req
-                    , mcp_http_body = body
+                    , mcp_http_body = Wai.strictRequestBody wai_req
                     }
         respond (mcpHTTPResponseToWai resp)
   where
@@ -231,6 +252,9 @@ mcpHTTPResponseToWai MCPHTTPResponse{..} =
             Wai.responseStream mcp_http_status mcp_http_response_headers $ \write flush ->
                 let loop EventStop = flush
                     loop (EventAwait next) = next >>= loop
+                    loop (EventScoped acquire) = mask $ \restore -> do
+                        (rest, release) <- acquire
+                        restore (loop rest) `finally` release
                     loop (EventYield msg rest) = do
                         write (BB.lazyByteString (renderSSEEvent msg))
                         flush
@@ -246,9 +270,11 @@ body for one request to the MCP endpoint.
 
 Checks, in this order: @Origin@ ('mcp_origin_validator', @403@), method
 (@405@), @Content-Type@ (@415@), body (@400@), and for requests @Accept@
-(@406@).  A notification or response is answered with @202@; a response that
-matches a pending server-to-client request (see 'ProcessClientInput') wakes
-the stream waiting for it.  A request is processed with 'processMethod' and
+(@406@).  The body is read only after the first three checks have passed.
+A notification is answered with @202@.  A response or error that matches a
+pending server-to-client request (see 'ProcessClientInput') is answered with
+@202@ and wakes the stream waiting for it; with an error, that stream ends
+with 'clientInputErrorInfo' for the original request.  A request is processed with 'processMethod' and
 answered with an SSE stream.  Authentication is not part of the core; the
 authenticated transport checks it before calling here.
 
@@ -288,8 +314,9 @@ handleAllowedRequest ::
 handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
     | mcp_http_method /= methodPost = return methodNotAllowed
     | not jsonContentType = return (emptyResponse status415 [])
-    | otherwise =
-        case Aeson.eitherDecode mcp_http_body of
+    | otherwise = do
+        body <- mcp_http_body
+        case Aeson.eitherDecode body of
             Left err ->
                 return $ badRequest pARSE_ERROR ("Parse error: " <> T.pack err) Nothing
             Right json_value -> case Aeson.fromJSON json_value of
@@ -322,33 +349,17 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
     handleMessage :: JSONRPCMessage -> IO MCPHTTPResponse
     handleMessage = \case
         -- Notifications are accepted and not processed further.
-        NotificationMessage _ -> return accepted
-        -- A client may answer a server-to-client request with an error.  It is
-        -- accepted, but cannot be handed to the waiting continuation, which
-        -- only takes a result.
-        ErrorMessage _ -> return accepted
-        -- Fill in the MVar of the pending server-to-client request.
-        ResponseMessage (JSONRPCResponse _ (RequestId req_id) result) ->
-            case Aeson.fromJSON req_id of
-                Aeson.Error _ ->
-                    return $ badRequest iNVALID_REQUEST "Invalid response id" Nothing
-                Aeson.Success req_index -> do
-                    mb_mvar <- modifyMVar state_var $ \cur_st ->
-                        let pending = mcp_pending_responses cur_st
-                         in return
-                                ( cur_st{mcp_pending_responses = IM.delete req_index pending}
-                                , IM.lookup req_index pending
-                                )
-                    case mb_mvar of
-                        Nothing ->
-                            return $
-                                badRequest
-                                    iNVALID_REQUEST
-                                    "Server received unexpected response"
-                                    Nothing
-                        Just mvar -> do
-                            _ <- tryPutMVar mvar result
-                            return accepted
+        NotificationMessage (JSONRPCNotification jsonrpc _ _)
+            | jsonrpc /= rPC_VERSION -> return invalidVersion
+            | otherwise -> return accepted
+        -- A client's answer to a server-to-client request, a result or an
+        -- error, wakes the request waiting for it.
+        ResponseMessage (JSONRPCResponse jsonrpc answer_id result)
+            | jsonrpc /= rPC_VERSION -> return invalidVersion
+            | otherwise -> deliverAnswer answer_id (Right result)
+        ErrorMessage (JSONRPCError jsonrpc answer_id err_info)
+            | jsonrpc /= rPC_VERSION -> return invalidVersion
+            | otherwise -> deliverAnswer answer_id (Left err_info)
         RequestMessage (JSONRPCRequest jsonrpc req_id method params)
             | jsonrpc /= rPC_VERSION ->
                 return $
@@ -375,6 +386,35 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
     validId req_id
         | isValidRequestId req_id = Just req_id
         | otherwise = Nothing
+
+    invalidVersion =
+        badRequest
+            iNVALID_REQUEST
+            ("Invalid jsonrpc version, must be '" <> rPC_VERSION <> "'")
+            Nothing
+
+    -- Hand a client's answer to the pending server-to-client request with the
+    -- same id, removing the entry in the same step.  An answer that no request
+    -- waits for is rejected.
+    deliverAnswer :: RequestId -> Either JSONRPCErrorInfo Aeson.Value -> IO MCPHTTPResponse
+    deliverAnswer (RequestId answer_id) answer =
+        case Aeson.fromJSON answer_id of
+            Aeson.Error _ -> return unexpectedAnswer
+            Aeson.Success req_index -> do
+                mb_mvar <- modifyMVar state_var $ \cur_st ->
+                    let pending = mcp_pending_responses cur_st
+                     in return
+                            ( cur_st{mcp_pending_responses = IM.delete req_index pending}
+                            , IM.lookup req_index pending
+                            )
+                case mb_mvar of
+                    Nothing -> return unexpectedAnswer
+                    Just mvar -> do
+                        _ <- tryPutMVar mvar answer
+                        return accepted
+
+    unexpectedAnswer =
+        badRequest iNVALID_REQUEST "Server received unexpected response" Nothing
 
     processRequest :: RequestId -> Text -> Aeson.Value -> IO MCPEventStream
     processRequest req_id method params = do
@@ -445,32 +485,55 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
                 flip EventYield EventStop $
                     ResponseMessage $
                         JSONRPCResponse rPC_VERSION req_id (recurReplaceMeta $ toJSON response)
-        ProcessClientInput ci_mthd ci_params ci_cont -> do
-            mvar <- newEmptyMVar
-            r_id <- modifyMVar state_var $ \cur_st -> do
-                let pr_id = mcp_pending_responses_next cur_st
-                let pending = mcp_pending_responses cur_st
-                return
-                    ( cur_st
-                        { mcp_pending_responses = IM.insert pr_id mvar pending
-                        , mcp_pending_responses_next = pr_id + 1
-                        }
-                    , pr_id
-                    )
-            let server_req_id = RequestId $ Aeson.Number $ fromIntegral r_id
-                msg = RequestMessage $ JSONRPCRequest rPC_VERSION server_req_id ci_mthd ci_params
-            return $
-                EventYield msg $
-                    EventAwait $ do
-                        ci_resp <- takeMVar mvar
-                        result <-
-                            modifyMVar state_var $
-                                runWithCurrentUser $
-                                    runExceptT $
-                                        ci_cont ci_resp
-                        case result of
-                            Left err -> resultStream req_id (ProcessServerError err)
-                            Right response -> resultStream req_id response
+        -- The pending entry is registered when the stream reaches this point
+        -- and removed when the client's answer arrives, when the rest of the
+        -- stream ends, or when the serving thread receives an exception. A
+        -- client that disconnects silently while we wait is not noticed (see
+        -- EventScoped), so its entry and thread stay until the wait ends.
+        ProcessClientInput ci_mthd ci_params ci_cont ->
+            return $ EventScoped $ do
+                mvar <- newEmptyMVar
+                r_id <- modifyMVar state_var $ \cur_st -> do
+                    let pr_id = mcp_pending_responses_next cur_st
+                    let pending = mcp_pending_responses cur_st
+                    return
+                        ( cur_st
+                            { mcp_pending_responses = IM.insert pr_id mvar pending
+                            , mcp_pending_responses_next = pr_id + 1
+                            }
+                        , pr_id
+                        )
+                -- The release takes the state lock, which another request may
+                -- hold for a long tool call. modifyMVar_ is interruptible, so
+                -- a second asynchronous exception while waiting for the lock
+                -- would skip the release and leak the entry; run it
+                -- uninterruptibly so it always completes.
+                let release =
+                        uninterruptibleMask_ $ modifyMVar_ state_var $ \cur_st ->
+                            return
+                                cur_st{mcp_pending_responses = IM.delete r_id (mcp_pending_responses cur_st)}
+                    server_req_id = RequestId $ Aeson.Number $ fromIntegral r_id
+                    msg = RequestMessage $ JSONRPCRequest rPC_VERSION server_req_id ci_mthd ci_params
+                    rest =
+                        EventYield msg $
+                            EventAwait $
+                                takeMVar mvar >>= \case
+                                    Left err_info ->
+                                        return $
+                                            flip EventYield EventStop $
+                                                ErrorMessage $
+                                                    JSONRPCError rPC_VERSION req_id $
+                                                        clientInputErrorInfo ci_mthd err_info
+                                    Right ci_resp -> do
+                                        result <-
+                                            modifyMVar state_var $
+                                                runWithCurrentUser $
+                                                    runExceptT $
+                                                        ci_cont ci_resp
+                                        case result of
+                                            Left err -> resultStream req_id (ProcessServerError err)
+                                            Right response -> resultStream req_id response
+                return (rest, release)
 
     request_context :: RequestContext
     request_context = httpRequestContext mcp_http_headers
@@ -506,7 +569,7 @@ errorMessage req_id code msg =
 emptyResponse :: Status -> ResponseHeaders -> MCPHTTPResponse
 emptyResponse status hdrs = MCPHTTPResponse status hdrs MCPHTTPBodyEmpty
 
--- | @202 Accepted@, no body: a notification or response was accepted.
+-- | @202 Accepted@, no body: a notification, response or error was accepted.
 accepted :: MCPHTTPResponse
 accepted = emptyResponse status202 []
 

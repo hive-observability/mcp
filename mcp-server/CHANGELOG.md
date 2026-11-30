@@ -11,7 +11,11 @@
   the authenticated transport authentication is checked first. The default
   (`initMCPServerState`) is `Nothing`, so existing deployments are not
   restricted. The 2025-06-18 specification requires servers to validate
-  `Origin` against DNS rebinding; set it for any server a browser can reach.
+  `Origin` against DNS rebinding; set it for any server a browser can reach,
+  and in particular restrict a `simpleHttpApp` server on localhost to
+  localhost origins.
+- `clientInputErrorInfo` in `MCP.Server.Common`: the error a request ends
+  with when the client answers its server-to-client request with an error.
 - Per-request context for handlers, read with
   `getRequestContext :: MCPServerT (Maybe RequestContext)` in the style of
   `getCurrentUser`. A `RequestContext` holds the protocol era of the request
@@ -77,9 +81,16 @@
     `JSONRPCEvent` stay.
   - `mcp` now depends on `http-types` directly (it already did through
     `servant` and `wai`).
+- **Breaking**: `mcp_pending_responses` is now
+  `IntMap (MVar (Either JSONRPCErrorInfo Aeson.Value))` (was
+  `IntMap (MVar Aeson.Value)`), so a client's error answer can reach the
+  waiting request. `MCP.Server.HTTP.Internal.MCPHTTPRequest`'s
+  `mcp_http_body` is the action that reads the body
+  (`IO ByteString`), and `MCPEventStream` has a new `EventScoped` step.
 - The HTTP transports follow the Streamable HTTP transport of MCP
   `2025-06-18` where they deviated from it:
-  - A `POST`ed notification, response or client error is answered with
+  - A `POST`ed notification, or a response or client error that answers a
+    pending server-to-client request, is answered with
     `202 Accepted` and no body (was `200` with an SSE event carrying a
     made-up `"ok"` notification, or an empty stream, or `400` for a client
     error). A response to a server-to-client request (`ProcessClientInput`)
@@ -97,9 +108,9 @@
     error) on the response stream, also when it comes from the continuation
     of a `ProcessClientInput`; the stream used to be aborted after its `200`
     had been sent.
-  - On the authenticated route, authentication is checked first: an
-    unauthenticated request gets `401` whatever its method, content type or
-    body (unauthenticated malformed bodies used to get `400`/`415`, other
+  - On the authenticated route, after the path check (`404` for paths below
+    `/mcp`), authentication comes first: an unauthenticated request gets
+    `401` whatever its method, `Origin`, content type or body (unauthenticated malformed bodies used to get `400`/`415`, other
     methods `405`). The `401` bodies are unchanged.
   - Unchanged: a request is answered with `200` and an SSE stream whose
     frames are byte-for-byte what they were; a wrong or missing
@@ -122,6 +133,20 @@
   JSON-RPC error `-32602` (invalid params), as the `2025-06-18` specification
   shows, instead of `-32601` (method not found). The message text
   (`Tool not found: <name>`) is unchanged.
+- A client's JSON-RPC error in answer to a server-to-client request
+  (`ProcessClientInput`) no longer leaves the HTTP request waiting forever:
+  it ends the request with `-32603` (`clientInputErrorInfo`); stdio answers
+  the same case the same way (it used to send `-32603` with only the
+  client's message). The entry in `mcp_pending_responses` is now removed
+  when the answer arrives, when the response stream ends, or when the thread
+  serving it receives an exception; it used to stay when the stream ended
+  without an answer. Known limitation: a client that disconnects silently
+  while the server waits is not detected under Warp, so its entry and the
+  waiting thread stay until an answer arrives; a wait timeout or keep-alive
+  writes would be needed and are not part of this release.
+- The HTTP transports decide `403`, `405` and `415` before reading the
+  request body, and reject notifications, responses and errors whose
+  `jsonrpc` is not `"2.0"` with `400` / `-32600` (requests already were).
 
 ### Migration
 - Applications serving `MCPAPI` must add exactly one instance. To keep the
@@ -155,6 +180,14 @@
   ```
 - Clients that treated the `200` + `"ok"` reply to a notification as success
   must accept `202` (every Streamable HTTP client does).
+- With the `initialize` gate gone on HTTP, a request can reach a handler
+  before `mcp_handler_init` has ever run, and after a server restart the hook
+  does not run again until some client sends `initialize`. Applications that
+  relied on the gate to guarantee initialised handler state must not rely on
+  it on HTTP: initialise the state in `initMCPServerState`, or have handlers
+  cope with uninitialised state (stdio still enforces the gate).
+- Code that reads `mcp_pending_responses` or fills its `MVar`s must use
+  `Right result` for a result and `Left errorInfo` for a client error.
 - `ServerCapabilities` has a new field, `extensions`. Code that builds it
   with record syntax adds `extensions = Nothing` (the JSON sent to clients is
   then unchanged); positional construction takes one more argument.

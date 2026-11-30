@@ -243,6 +243,31 @@ httpSpec t = describe (transport_name t) $ around (withContextTransport t) $ do
                 `shouldBe` [Just (Just (jsonHeaders <> auth <> [versionHeader]))]
             shouldBeCleared st
 
+    it "leaves nothing set when the client answers a ProcessClientInput with an error" $
+        \(app, auth, st, seen) -> do
+            result_var <- newEmptyMVar
+            _ <- forkIO $ do
+                r <- postJSON app (auth <> [versionHeader]) (callTool 6 "context-ask-tool")
+                putMVar result_var r
+            pending_id <- awaitPending st
+            let client_err = JSONRPCErrorInfo (-1) "declined" Nothing
+            ack <- postJSON app auth (toJSON (JSONRPCError rPC_VERSION (toRequestId pending_id) client_err))
+            statusOf ack `shouldBe` 202
+            resp <- takeMVar result_var
+            errorCode <$> lastError resp `shouldReturn` iNTERNAL_ERROR
+            -- The continuation did not run.
+            readIORef seen `shouldReturn` []
+            shouldBeCleared st
+            -- The next request gets its own, fresh context.
+            _ <- postJSON app auth (callTool 7 "context-tool")
+            obs <- readIORef seen
+            fmap (fmap request_protocol_version . snd) obs `shouldBe` [Just Nothing]
+            shouldBeCleared st
+  where
+    lastError resp = case reverse (sseMessages resp) of
+        (v : _) | Aeson.Success e <- Aeson.fromJSON v -> pure e
+        other -> fail ("expected a final JSON-RPC error, got " <> show other)
+
 -- | The context on the stdio transport.
 stdioSpec :: Spec
 stdioSpec = describe "stdio transport" $ do

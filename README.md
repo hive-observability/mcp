@@ -125,6 +125,7 @@ mkServerState = do
         , tools        = Just (ToolsCapability { listChanged = Just True })
         , completions  = Nothing
         , experimental = Nothing
+        , extensions   = Nothing
         }
       handlers = withToolHandlers myTools defaultProcessHandlers
   newMVar $ initMCPServerState () Nothing Nothing caps impl Nothing handlers

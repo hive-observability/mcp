@@ -28,7 +28,11 @@ import Data.Text (Text)
 import MCP.Protocol
 import MCP.Server (
     MCPServerState (..),
+    ProcessHandlers (..),
+    ProcessResult (..),
+    clientInputErrorInfo,
     serveStdio,
+    toolTextResult,
  )
 import MCP.TestServer (
     availableResourceTemplates,
@@ -58,6 +62,7 @@ stdioIntegrationSpec = describe "Stdio Transport" $ do
     completionStdioSpec
     loggingSpec
     errorSpec
+    clientInputSpec
 
 -- ** Test Helpers
 
@@ -360,3 +365,31 @@ errorSpec = describe "Error Handling" $ do
             -- Wait a bit for the server to process EOF
             threadDelay 50000
             return ()
+
+-- | Server-to-client requests ('ProcessClientInput') over stdio.
+clientInputSpec :: Spec
+clientInputSpec = describe "Client Input" $ do
+    let ask_state =
+            createStdioServerState
+                { mcp_process_handlers =
+                    processHandlers
+                        { callToolHandler = Just $ \_ ->
+                            pure $
+                                ProcessClientInput "elicitation/create" (Aeson.object []) $
+                                    \_ -> pure $ ProcessSuccess $ toolTextResult ["answered"]
+                        }
+                }
+    it "ends the request with -32603 carrying the client's error, as on HTTP" $
+        withStdioServerState ask_state $ \(h_read, h_write) -> do
+            initializeServer h_read h_write
+            sendMsg h_write (toJSON $ createCallToolRequest 5 "ask" [])
+            server_req <- BS.hGetLine h_read
+            JSONRPCRequest _ server_req_id mthd _ <-
+                either fail pure (Aeson.eitherDecodeStrict' server_req)
+            mthd `shouldBe` "elicitation/create"
+            let client_err = JSONRPCErrorInfo (-1) "User declined" Nothing
+            sendMsg h_write (JSONRPCError rPC_VERSION server_req_id client_err)
+            JSONRPCError _ rid err_info <- recvError h_read
+            rid `shouldBe` toRequestId (5 :: Int)
+            err_info `shouldBe` clientInputErrorInfo "elicitation/create" client_err
+            code err_info `shouldBe` iNTERNAL_ERROR
