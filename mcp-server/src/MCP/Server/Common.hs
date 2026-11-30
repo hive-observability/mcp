@@ -383,8 +383,6 @@ initMCPServerState init_state handler_init handler_finalize server_caps impl ins
         , mcp_handler_init = handler_init
         , mcp_handler_finalize = handler_finalize
         , mcp_client_capabilities = Nothing
-        , mcp_client_capabilities_raw = Nothing
-        , mcp_protocol_version = Nothing
         , mcp_request_context = Nothing
         , mcp_log_level = Just Warning
         , mcp_pending_responses = IM.empty
@@ -624,12 +622,6 @@ data MCPServerState = MCPServerState
     -- ^ Client's declared capabilities, as sent with the last @initialize@.
     -- Process-wide: on the HTTP transports, which have no sessions, it holds
     -- whichever client initialized last; use 'getRequestContext' instead.
-    , mcp_client_capabilities_raw :: Maybe Aeson.Value
-    -- ^ The same capabilities as the client sent them (raw JSON), see
-    -- 'request_client_capabilities_raw'.
-    , mcp_protocol_version :: Maybe Text
-    -- ^ The protocol version the last @initialize@ was answered with.
-    -- Process-wide like 'mcp_client_capabilities'.
     , mcp_request_context :: Maybe RequestContext
     -- ^ Context of the request currently being processed.  Set per request
     -- by every transport before each handler runs and cleared afterward.
@@ -816,8 +808,6 @@ processKnownMethod "initialize" p
             s
                 { mcp_server_initialized = True
                 , mcp_client_capabilities = Just capabilities
-                , mcp_client_capabilities_raw = rawCapabilities p
-                , mcp_protocol_version = Just pROTOCOL_VERSION
                 }
         let result =
                 InitializeResult
@@ -829,11 +819,6 @@ processKnownMethod "initialize" p
                     }
         return $ ProcessSuccess $ toJSON result
 processKnownMethod _ _ = method_not_found
-
--- | The @capabilities@ member of @initialize@ params, as sent.
-rawCapabilities :: Aeson.Value -> Maybe Aeson.Value
-rawCapabilities (Aeson.Object o) = KM.lookup "capabilities" o
-rawCapabilities _ = Nothing
 
 -- | Standard JSON-RPC error responses
 missing_params :: StateT MCPServerState IO (ProcessResult Aeson.Value)

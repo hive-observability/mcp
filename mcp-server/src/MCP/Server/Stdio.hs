@@ -23,6 +23,7 @@ import Control.Monad.Except
 import Control.Monad.State.Lazy
 import Data.Aeson (encode)
 import Data.Aeson qualified as Aeson
+import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString.Char8 qualified as BS
 import Data.ByteString.Lazy.Char8 qualified as BSL
 import Data.IORef
@@ -68,10 +69,14 @@ serveStdio h_in h_out initial_state = do
     hSetBuffering h_in LineBuffering
     hSetBuffering h_out LineBuffering
     state_ref <- newIORef initial_state
-    loop state_ref
+    -- What this client's initialize established, for the request context.
+    -- Kept here rather than in MCPServerState: it is specific to this
+    -- transport's one-client-per-process session.
+    session_ref <- newIORef legacyRequestContext
+    loop session_ref state_ref
   where
-    loop :: IORef MCPServerState -> IO ()
-    loop state_ref = do
+    loop :: IORef RequestContext -> IORef MCPServerState -> IO ()
+    loop session_ref state_ref = do
         eof <- hIsEOF h_in
         if eof
             then return ()
@@ -84,13 +89,13 @@ serveStdio h_in h_out initial_state = do
                             ErrorMessage $
                                 JSONRPCError rPC_VERSION (RequestId Aeson.Null) $
                                     JSONRPCErrorInfo pARSE_ERROR (T.pack err) Nothing
-                        loop state_ref
+                        loop session_ref state_ref
                     Right msg -> do
-                        processStdioMessage state_ref msg
-                        loop state_ref
+                        processStdioMessage session_ref state_ref msg
+                        loop session_ref state_ref
 
-    processStdioMessage :: IORef MCPServerState -> JSONRPCMessage -> IO ()
-    processStdioMessage state_ref = \case
+    processStdioMessage :: IORef RequestContext -> IORef MCPServerState -> JSONRPCMessage -> IO ()
+    processStdioMessage session_ref state_ref = \case
         NotificationMessage _ ->
             -- Notifications don't produce a response
             return ()
@@ -119,7 +124,7 @@ serveStdio h_in h_out initial_state = do
                         else do
                             cur_st <- readIORef state_ref
                             let initialized = mcp_server_initialized cur_st
-                                ctx = stdioRequestContext cur_st
+                            ctx <- readIORef session_ref
 
                             -- Process the request with its context set
                             -- (cleared again by withRequestContext)
@@ -128,6 +133,13 @@ serveStdio h_in h_out initial_state = do
                                     withRequestContext ctx $
                                         processMethod initialized method params
                             writeIORef state_ref new_st
+
+                            -- A successful initialize sets the context of
+                            -- every later request.
+                            case (method, res) of
+                                ("initialize", ProcessSuccess init_result) ->
+                                    writeIORef session_ref (initializedContext params init_result)
+                                _ -> return ()
 
                             -- Handle ProcessClientInput by synchronous read/write
                             resolved <- resolveClientInput ctx state_ref res
@@ -217,15 +229,29 @@ serveStdio h_in h_out initial_state = do
         BSL.hPut h_out "\n"
         hFlush h_out
 
-{- | The context of a request on the stdio transport: one process serves one
-client, so the protocol version and client capabilities of its
-@initialize@ hold for every later request.  Before @initialize@ (and for the
+{- | The context of the requests that follow a successful @initialize@ on
+the stdio transport: one process serves one client, so the protocol version
+the server answered with and the client capabilities the client sent (typed
+and raw) hold for every later request.  Before @initialize@ (and for the
 @initialize@ request itself) they are not known.
 -}
-stdioRequestContext :: MCPServerState -> RequestContext
-stdioRequestContext st =
+initializedContext ::
+    -- | The params of the @initialize@ request
+    Aeson.Value ->
+    -- | Its result
+    Aeson.Value ->
+    RequestContext
+initializedContext params result =
     legacyRequestContext
-        { request_protocol_version = mcp_protocol_version st
-        , request_client_capabilities = mcp_client_capabilities st
-        , request_client_capabilities_raw = mcp_client_capabilities_raw st
+        { request_protocol_version = member "protocolVersion" result >>= parseMaybe
+        , request_client_capabilities = raw_caps >>= parseMaybe
+        , request_client_capabilities_raw = raw_caps
         }
+  where
+    raw_caps = member "capabilities" params
+    member k (Aeson.Object o) = KM.lookup k o
+    member _ _ = Nothing
+    parseMaybe :: (Aeson.FromJSON a) => Aeson.Value -> Maybe a
+    parseMaybe v = case Aeson.fromJSON v of
+        Aeson.Success a -> Just a
+        Aeson.Error _ -> Nothing

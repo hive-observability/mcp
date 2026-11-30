@@ -30,9 +30,9 @@
   stdio transport the version and capabilities of `initialize`. Also new:
   `legacyRequestContext`, `withRequestContext` (for applications that call
   `processMethod` directly), `MCP.Server.HTTP.Internal.httpRequestContext`,
-  and the `MCPServerState` fields `mcp_request_context`,
-  `mcp_client_capabilities_raw` (the raw capabilities of `initialize`) and
-  `mcp_protocol_version` (the version `initialize` was answered with).
+  and the `MCPServerState` field `mcp_request_context`. The stdio transport
+  keeps what `initialize` established in its own loop, not in
+  `MCPServerState`.
 - Catch-all method handler: the new field `fallbackHandler :: Maybe (Text ->
   Value -> MCPServerT (Maybe (ProcessResult Value)))` of `ProcessHandlers`.
   It receives the method name and raw params of every request the library
@@ -195,11 +195,10 @@
   `defaultProcessHandlers` (or `withToolHandlers`) and sets fields with record
   updates keeps compiling; code that applies the `ProcessHandlers`
   constructor positionally passes one more argument (`Nothing`).
-- `MCPServerState` has three new fields, `mcp_request_context`,
-  `mcp_client_capabilities_raw` and `mcp_protocol_version`.
-  `initMCPServerState` keeps its arguments and sets them to `Nothing`;
-  record updates keep compiling. Code that builds `MCPServerState` with
-  record syntax adds the three fields with `Nothing`.
+- `MCPServerState` has a new field, `mcp_request_context`.
+  `initMCPServerState` keeps its arguments and sets it to `Nothing`; record
+  updates keep compiling. Code that builds `MCPServerState` with record
+  syntax adds `mcp_request_context = Nothing`.
 
 ## 0.3.2.0
 
