@@ -765,65 +765,83 @@ processMethod _ mthd params = do
 
 {- | Whether the library answers a method with a handler of its own: the
 lifecycle methods it always answers, and the built-in methods whose handler
-in t'ProcessHandlers' is set.  Must list the methods of 'processKnownMethod'.
+in t'ProcessHandlers' is set.  Derived from 'builtinMethod', like the
+routing itself.
 -}
 hasOwnHandler :: ProcessHandlers -> Text -> Bool
-hasOwnHandler handlers = \case
-    "initialize" -> True
-    "ping" -> True
-    "logging/setLevel" -> True
-    "resources/list" -> isJust (listResourcesHandler handlers)
-    "resources/read" -> isJust (readResourceHandler handlers)
-    "resources/subscribe" -> isJust (subscribeHandler handlers)
-    "resources/unsubscribe" -> isJust (unsubscribeHandler handlers)
-    "tools/list" -> isJust (listToolsHandler handlers)
-    "tools/call" -> isJust (callToolHandler handlers)
-    "prompts/list" -> isJust (listPromptsHandler handlers)
-    "prompts/get" -> isJust (getPromptHandler handlers)
-    "resources/templates/list" -> isJust (listResourceTemplatesHandler handlers)
-    "completion/complete" -> isJust (completeHandler handlers)
-    _ -> False
+hasOwnHandler handlers mthd = maybe False (`builtin_handled` handlers) (builtinMethod mthd)
 
 -- | The library's own routing, after the initialization gate.
 processKnownMethod :: Text -> Aeson.Value -> StateT MCPServerState IO (ProcessResult Aeson.Value)
-processKnownMethod mthd Aeson.Null | mthd `Set.member` allowedWithoutParams = processKnownMethod mthd (object [])
-processKnownMethod "resources/list" mb_arg = runProcessHandler listResourcesHandler mb_arg
-processKnownMethod "resources/read" mb_arg = runProcessHandler readResourceHandler mb_arg
-processKnownMethod "resources/subscribe" mb_arg = runProcessHandler subscribeHandler mb_arg
-processKnownMethod "resources/unsubscribe" mb_arg = runProcessHandler unsubscribeHandler mb_arg
-processKnownMethod "tools/list" mb_arg = runProcessHandler listToolsHandler mb_arg
-processKnownMethod "tools/call" mb_arg = runProcessHandler callToolHandler mb_arg
-processKnownMethod "prompts/list" mb_arg = runProcessHandler listPromptsHandler mb_arg
-processKnownMethod "prompts/get" mb_arg = runProcessHandler getPromptHandler mb_arg
-processKnownMethod "resources/templates/list" mb_arg = runProcessHandler listResourceTemplatesHandler mb_arg
-processKnownMethod "completion/complete" mb_arg = runProcessHandler completeHandler mb_arg
-processKnownMethod "ping" _ = return $ ProcessSuccess (toJSON $ object [])
-processKnownMethod "logging/setLevel" p
-    | Aeson.Error e <- fromJSON @SetLevelParams p = invalid_params e
-processKnownMethod "logging/setLevel" p
-    | Aeson.Success (SetLevelParams{level = level}) <- fromJSON @SetLevelParams p = do
-        modify $ \s -> s{mcp_log_level = Just level}
-        return $ ProcessSuccess Aeson.Null
-processKnownMethod "initialize" p
-    | Aeson.Error e <- fromJSON @InitializeParams p = invalid_params e
-processKnownMethod "initialize" p
-    | Aeson.Success (InitializeParams{capabilities = capabilities}) <- fromJSON @InitializeParams p = do
-        MCPServerState{..} <- get
-        modify $ \s ->
-            s
-                { mcp_server_initialized = True
-                , mcp_client_capabilities = Just capabilities
-                }
-        let result =
-                InitializeResult
-                    { protocolVersion = pROTOCOL_VERSION
-                    , capabilities = mcp_server_capabilities
-                    , serverInfo = mcp_implementation
-                    , instructions = mcp_instructions
-                    , _meta = Nothing
+processKnownMethod mthd params =
+    case builtinMethod mthd of
+        Nothing -> method_not_found
+        Just builtin -> builtin_run builtin params'
+  where
+    params'
+        | Aeson.Null <- params, mthd `Set.member` allowedWithoutParams = object []
+        | otherwise = params
+
+-- | A method the library routes itself.
+data BuiltinMethod = BuiltinMethod
+    { builtin_handled :: ProcessHandlers -> Bool
+    -- ^ Whether the library has a handler for it with these handlers
+    , builtin_run :: Aeson.Value -> StateT MCPServerState IO (ProcessResult Aeson.Value)
+    -- ^ Answer it, given its params
+    }
+
+{- | The one table of built-in methods: both 'processKnownMethod' and
+'hasOwnHandler' (which decides when the 'fallbackHandler' is consulted)
+read it, so a method added here is routed and shadows the fallback at once.
+-}
+builtinMethod :: Text -> Maybe BuiltinMethod
+builtinMethod = \case
+    "resources/list" -> viaHandler listResourcesHandler
+    "resources/read" -> viaHandler readResourceHandler
+    "resources/subscribe" -> viaHandler subscribeHandler
+    "resources/unsubscribe" -> viaHandler unsubscribeHandler
+    "tools/list" -> viaHandler listToolsHandler
+    "tools/call" -> viaHandler callToolHandler
+    "prompts/list" -> viaHandler listPromptsHandler
+    "prompts/get" -> viaHandler getPromptHandler
+    "resources/templates/list" -> viaHandler listResourceTemplatesHandler
+    "completion/complete" -> viaHandler completeHandler
+    "ping" -> always $ \_ -> return $ ProcessSuccess (toJSON $ object [])
+    "logging/setLevel" -> always setLogLevel
+    "initialize" -> always initialize
+    _ -> Nothing
+  where
+    viaHandler ::
+        (Aeson.FromJSON a, Aeson.ToJSON b) =>
+        (ProcessHandlers -> Maybe (a -> MCPServerT (ProcessResult b))) ->
+        Maybe BuiltinMethod
+    viaHandler handler = Just $ BuiltinMethod (isJust . handler) (runProcessHandler handler)
+    always = Just . BuiltinMethod (const True)
+
+    setLogLevel p = case fromJSON @SetLevelParams p of
+        Aeson.Error e -> invalid_params e
+        Aeson.Success (SetLevelParams{level = level}) -> do
+            modify $ \s -> s{mcp_log_level = Just level}
+            return $ ProcessSuccess Aeson.Null
+
+    initialize p = case fromJSON @InitializeParams p of
+        Aeson.Error e -> invalid_params e
+        Aeson.Success (InitializeParams{capabilities = capabilities}) -> do
+            MCPServerState{..} <- get
+            modify $ \s ->
+                s
+                    { mcp_server_initialized = True
+                    , mcp_client_capabilities = Just capabilities
                     }
-        return $ ProcessSuccess $ toJSON result
-processKnownMethod _ _ = method_not_found
+            let result =
+                    InitializeResult
+                        { protocolVersion = pROTOCOL_VERSION
+                        , capabilities = mcp_server_capabilities
+                        , serverInfo = mcp_implementation
+                        , instructions = mcp_instructions
+                        , _meta = Nothing
+                        }
+            return $ ProcessSuccess $ toJSON result
 
 -- | Standard JSON-RPC error responses
 missing_params :: StateT MCPServerState IO (ProcessResult Aeson.Value)
