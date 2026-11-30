@@ -858,6 +858,22 @@ httpSpec t = describe (transport_name t) $ around (withModern t) $ do
                 hdrs = filter ((/= "MCP-Protocol-Version") . fst) (modernHeaders "tools/list" Nothing) <> [("MCP-Protocol-Version", "2099-01-01")]
             resp <- postWith env hdrs (modernReqMeta 31 "tools/list" [] meta)
             errorCodeOf 400 (num 31) resp `shouldReturn` uNSUPPORTED_PROTOCOL_VERSION
+        it "explains a legacy revision named in _meta" $ \env -> do
+            let meta = object ["io.modelcontextprotocol/protocolVersion" .= ("2025-06-18" :: Text), "io.modelcontextprotocol/clientCapabilities" .= object []]
+                hdrs = filter ((/= "MCP-Protocol-Version") . fst) (modernHeaders "tools/list" Nothing) <> [("MCP-Protocol-Version", "2025-06-18")]
+            resp <- postWith env hdrs (modernReqMeta 32 "tools/list" [] meta)
+            (code, e) <- expectError 400 (num 32) resp
+            code `shouldBe` uNSUPPORTED_PROTOCOL_VERSION
+            KM.lookup "data" e
+                `shouldBe` Just
+                    ( object
+                        [ "supported" .= ["2026-07-28", "2025-06-18" :: Text]
+                        , "requested" .= ("2025-06-18" :: Text)
+                        , "initializeOnly" .= ["2025-06-18" :: Text]
+                        ]
+                    )
+            (KM.lookup "message" e >>= \case Aeson.String m -> Just ("only through initialize" `T.isInfixOf` m); _ -> Nothing)
+                `shouldBe` Just True
         it "answers an unsupported version with -32022, supported and requested" $ \env -> do
             let meta = object ["io.modelcontextprotocol/protocolVersion" .= ("2099-01-01" :: Text), "io.modelcontextprotocol/clientCapabilities" .= object []]
                 hdrs = filter ((/= "MCP-Protocol-Version") . fst) (modernHeaders "tools/list" Nothing) <> [("MCP-Protocol-Version", "2099-01-01")]
@@ -1284,6 +1300,9 @@ stdioSpec = describe "stdio transport" $ do
         (code_of <$> recv h_read) `shouldReturn` Just (num iNVALID_PARAMS)
         sendMsg h_write (modernReqMeta 2 "tools/list" [] (object ["io.modelcontextprotocol/protocolVersion" .= ("2099-01-01" :: Text), "io.modelcontextprotocol/clientCapabilities" .= object []]))
         (code_of <$> recv h_read) `shouldReturn` Just (num uNSUPPORTED_PROTOCOL_VERSION)
+        sendMsg h_write (modernReqMeta 22 "tools/list" [] (object ["io.modelcontextprotocol/protocolVersion" .= ("2025-06-18" :: Text)]))
+        lv <- recv h_read
+        (field "error" lv >>= field "data" >>= field "initializeOnly") `shouldBe` Just (toJSON ["2025-06-18" :: Text])
         sendMsg h_write (modernReqMeta 21 "tools/list" [] (object ["io.modelcontextprotocol/protocolVersion" .= ("2099-01-01" :: Text)]))
         (code_of <$> recv h_read) `shouldReturn` Just (num uNSUPPORTED_PROTOCOL_VERSION)
         sendMsg h_write (object ["jsonrpc" .= ("2.0" :: Text), "id" .= Aeson.Null, "method" .= ("tools/list" :: Text), "params" .= object ["_meta" .= metaWith (object [])]])

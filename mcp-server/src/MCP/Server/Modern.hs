@@ -98,6 +98,7 @@ import Data.Maybe (isJust)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
+import Data.Text qualified as T
 import MCP.Server.Common
 import Network.HTTP.Types (RequestHeaders)
 
@@ -229,10 +230,35 @@ modernRequestContext RequestMeta{..} hdrs =
 in 'sUPPORTED_MODERN_PROTOCOL_VERSIONS', otherwise 'Nothing'.  @supported@ is
 'sUPPORTED_PROTOCOL_VERSIONS', as in @server\/discover@.  On HTTP it is
 sent with status @400@.
+
+When the requested version is one the server supports only through
+@initialize@ (a session-based revision, 'sUPPORTED_LEGACY_PROTOCOL_VERSIONS'),
+@supported@ lists it too, which taken literally would invite the client to
+retry with the same version.  The message then says so, and @data@ gets a
+further member, @initializeOnly@, naming those revisions: a client wanting
+one of them sends @initialize@ (without @_meta@); in @_meta@ it names a
+version of @supported@ that is not in @initializeOnly@.
 -}
 unsupportedVersionError :: Text -> Maybe JSONRPCErrorInfo
 unsupportedVersionError v
     | isModernProtocolVersion v = Nothing
+    | v `elem` sUPPORTED_LEGACY_PROTOCOL_VERSIONS =
+        Just $
+            JSONRPCErrorInfo
+                uNSUPPORTED_PROTOCOL_VERSION
+                ( "Protocol version "
+                    <> v
+                    <> " is supported only through initialize, not in _meta; name one of "
+                    <> T.intercalate ", " sUPPORTED_MODERN_PROTOCOL_VERSIONS
+                    <> " in _meta, or send initialize without _meta"
+                )
+                ( Just $
+                    object
+                        [ "supported" .= sUPPORTED_PROTOCOL_VERSIONS
+                        , "requested" .= v
+                        , "initializeOnly" .= sUPPORTED_LEGACY_PROTOCOL_VERSIONS
+                        ]
+                )
     | otherwise =
         Just $
             JSONRPCErrorInfo
