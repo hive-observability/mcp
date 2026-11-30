@@ -269,8 +269,10 @@ main = hspec $ do
             it "names 2026-07-28 as the modern revision" $ do
                 mODERN_PROTOCOL_VERSION `shouldBe` "2026-07-28"
                 sUPPORTED_MODERN_PROTOCOL_VERSIONS `shouldBe` ["2026-07-28"]
-            it "accepts the Streamable HTTP legacy revisions" $
-                sUPPORTED_LEGACY_PROTOCOL_VERSIONS `shouldBe` ["2025-03-26", "2025-06-18", "2025-11-25"]
+            it "negotiates 2025-06-18 with initialize" $
+                sUPPORTED_LEGACY_PROTOCOL_VERSIONS `shouldBe` ["2025-06-18"]
+            it "lists the modern revision first" $
+                sUPPORTED_PROTOCOL_VERSIONS `shouldBe` ["2026-07-28", "2025-06-18"]
             it "has the 2026-07-28 error codes" $
                 (hEADER_MISMATCH, mISSING_REQUIRED_CLIENT_CAPABILITY, uNSUPPORTED_PROTOCOL_VERSION)
                     `shouldBe` (-32020, -32021, -32022)

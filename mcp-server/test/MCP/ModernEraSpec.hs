@@ -424,7 +424,7 @@ httpSpec t = describe (transport_name t) $ around (withModern t) $ do
                     , "id" .= (1 :: Int)
                     , "result"
                         .= object
-                            [ "supportedVersions" .= ["2026-07-28" :: Text]
+                            [ "supportedVersions" .= ["2026-07-28", "2025-06-18" :: Text]
                             , "capabilities"
                                 .= object
                                     [ "resources" .= object []
@@ -721,7 +721,7 @@ httpSpec t = describe (transport_name t) $ around (withModern t) $ do
             (code, e) <- expectError 400 (num 30) resp
             code `shouldBe` uNSUPPORTED_PROTOCOL_VERSION
             KM.lookup "data" e
-                `shouldBe` Just (object ["supported" .= ["2026-07-28" :: Text], "requested" .= ("2099-01-01" :: Text)])
+                `shouldBe` Just (object ["supported" .= ["2026-07-28", "2025-06-18" :: Text], "requested" .= ("2099-01-01" :: Text)])
 
     describe "_meta validation" $ do
         let invalid env params = do
@@ -954,8 +954,8 @@ legacyVersionHeaderSpec = describe "MCP-Protocol-Version on legacy requests" $
     forM_ [authTransport, simpleTransport] $ \t -> describe (transport_name t) $ around (withModern t) $ do
         let legacy_hdrs = [("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream")]
             list_req = toJSON (createListToolsRequest 7)
-        it "serves the supported legacy revisions and a missing header" $ \env -> do
-            forM_ ["2025-03-26", "2025-06-18", "2025-11-25"] $ \v -> do
+        it "serves 2025-06-18, the tolerated 2025-03-26 and a missing header" $ \env -> do
+            forM_ ["2025-03-26", "2025-06-18"] $ \v -> do
                 resp <- postWith env (legacy_hdrs <> [("MCP-Protocol-Version", v)]) list_req
                 statusOf resp `shouldBe` 200
                 contentType resp `shouldBe` Just "text/event-stream"
@@ -966,6 +966,10 @@ legacyVersionHeaderSpec = describe "MCP-Protocol-Version on legacy requests" $
             (code, e) <- expectError 400 (num 7) resp
             code `shouldBe` iNVALID_REQUEST
             (KM.lookup "data" e >>= field "requested") `shouldBe` Just "1999-01-01"
+            (KM.lookup "data" e >>= field "supported") `shouldBe` Just (toJSON ["2025-06-18" :: Text])
+        it "answers 2025-11-25, which initialize never negotiates, with 400" $ \env -> do
+            resp <- postWith env (legacy_hdrs <> [("MCP-Protocol-Version", "2025-11-25")]) list_req
+            errorCodeOf 400 (num 7) resp `shouldReturn` iNVALID_REQUEST
         it "answers a notification with an unsupported revision with 400" $ \env -> do
             let notif = object ["jsonrpc" .= ("2.0" :: Text), "method" .= ("notifications/initialized" :: Text)]
             resp <- postWith env (legacy_hdrs <> [("MCP-Protocol-Version", "1999-01-01")]) notif
@@ -1035,7 +1039,7 @@ stdioSpec = describe "stdio transport" $ do
                 )
         sendMsg h_write (modernReq 2 "server/discover" [])
         d <- recv h_read
-        (field "result" d >>= field "supportedVersions") `shouldBe` Just (toJSON ["2026-07-28" :: Text])
+        (field "result" d >>= field "supportedVersions") `shouldBe` Just (toJSON ["2026-07-28", "2025-06-18" :: Text])
         -- A legacy request is still gated: nobody sent initialize.
         sendMsg h_write (toJSON (createListToolsRequest 3))
         l <- recv h_read

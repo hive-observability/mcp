@@ -111,6 +111,7 @@ module MCP.Protocol (
     mODERN_PROTOCOL_VERSION,
     sUPPORTED_MODERN_PROTOCOL_VERSIONS,
     sUPPORTED_LEGACY_PROTOCOL_VERSIONS,
+    sUPPORTED_PROTOCOL_VERSIONS,
 
     -- ** Error codes
     sERVER_NOT_INITIALIZED,
@@ -1179,20 +1180,27 @@ mODERN_PROTOCOL_VERSION :: Text
 mODERN_PROTOCOL_VERSION = "2026-07-28"
 
 {- | The stateless revisions a request may name in its @_meta@:
-@[\"2026-07-28\"]@.  This is the list a server reports in
-@server\/discover@ (@supportedVersions@) and in an unsupported-version
-error (@data.supported@).
+@[\"2026-07-28\"]@.
 -}
 sUPPORTED_MODERN_PROTOCOL_VERSIONS :: [Text]
 sUPPORTED_MODERN_PROTOCOL_VERSIONS = [mODERN_PROTOCOL_VERSION]
 
-{- | The session-based revisions whose clients a server accepts on the
-Streamable HTTP transport, as named in the @MCP-Protocol-Version@ header:
-@2025-03-26@, @2025-06-18@ and @2025-11-25@, the legacy revisions that use
-that transport.  @initialize@ is still answered with 'pROTOCOL_VERSION'.
+{- | The session-based revisions a server negotiates with @initialize@:
+@[\"2025-06-18\"]@ ('pROTOCOL_VERSION').
 -}
 sUPPORTED_LEGACY_PROTOCOL_VERSIONS :: [Text]
-sUPPORTED_LEGACY_PROTOCOL_VERSIONS = ["2025-03-26", pROTOCOL_VERSION, "2025-11-25"]
+sUPPORTED_LEGACY_PROTOCOL_VERSIONS = [pROTOCOL_VERSION]
+
+{- | Every revision the server supports, the stateless ones first:
+@[\"2026-07-28\", \"2025-06-18\"]@.  This is the list reported in
+@server\/discover@ (@supportedVersions@) and in an unsupported-version error
+(@data.supported@), as the versioning page of @2026-07-28@ shows it (a
+modern revision next to an @initialize@-era one).  Only the stateless ones
+can be named in a request's @_meta@; the session-based ones are negotiated
+with @initialize@.
+-}
+sUPPORTED_PROTOCOL_VERSIONS :: [Text]
+sUPPORTED_PROTOCOL_VERSIONS = sUPPORTED_MODERN_PROTOCOL_VERSIONS <> sUPPORTED_LEGACY_PROTOCOL_VERSIONS
 
 {- | JSON-RPC error code for requests received before the server has been
 initialized (-32002).  Revisions up to @2025-11-25@ also used it for a

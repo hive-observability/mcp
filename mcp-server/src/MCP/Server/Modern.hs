@@ -218,7 +218,8 @@ modernRequestContext RequestMeta{..} hdrs =
 
 {- | @-32022@ ('uNSUPPORTED_PROTOCOL_VERSION') with
 @data: {supported, requested}@ when the request names a version that is not
-in 'sUPPORTED_MODERN_PROTOCOL_VERSIONS', otherwise 'Nothing'.  On HTTP it is
+in 'sUPPORTED_MODERN_PROTOCOL_VERSIONS', otherwise 'Nothing'.  @supported@ is
+'sUPPORTED_PROTOCOL_VERSIONS', as in @server\/discover@.  On HTTP it is
 sent with status @400@.
 -}
 unsupportedVersionError :: Text -> Maybe JSONRPCErrorInfo
@@ -231,7 +232,7 @@ unsupportedVersionError v
                 "Unsupported protocol version"
                 ( Just $
                     object
-                        [ "supported" .= sUPPORTED_MODERN_PROTOCOL_VERSIONS
+                        [ "supported" .= sUPPORTED_PROTOCOL_VERSIONS
                         , "requested" .= v
                         ]
                 )
@@ -346,16 +347,16 @@ runModernRequest mthd params
   where
     methodNotFound = JSONRPCErrorInfo mETHOD_NOT_FOUND "Method not found" Nothing
 
-{- | The answer to @server\/discover@: 'sUPPORTED_MODERN_PROTOCOL_VERSIONS'
-(the versions a request may name in its @_meta@; the legacy revision is not
-listed, because it is negotiated with @initialize@, not named per request),
+{- | The answer to @server\/discover@: 'sUPPORTED_PROTOCOL_VERSIONS' (the
+stateless revision first, then the session-based one, negotiated with
+@initialize@; only the first can be named in a request's @_meta@),
 the server capabilities (with @extensions@), the instructions, and the
 caching hints of the server state.
 -}
 discoverResult :: MCPServerState -> DiscoverResult
 discoverResult st =
     DiscoverResult
-        { supportedVersions = sUPPORTED_MODERN_PROTOCOL_VERSIONS
+        { supportedVersions = sUPPORTED_PROTOCOL_VERSIONS
         , capabilities = mcp_server_capabilities st
         , instructions = mcp_instructions st
         , resultType = "complete"

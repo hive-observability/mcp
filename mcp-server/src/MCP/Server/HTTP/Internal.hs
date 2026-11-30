@@ -55,10 +55,12 @@ Legacy era (@2025-06-18@):
 * A response or error that answers a pending server-to-client request:
   @202 Accepted@, no body.  One that no request waits for: @400@ with
   JSON-RPC error @-32600@ and no id.
-* An @MCP-Protocol-Version@ header that names no revision in
-  'sUPPORTED_LEGACY_PROTOCOL_VERSIONS': @400@ with JSON-RPC error @-32600@
-  (data: @supported@, @requested@).  Without the header the request is
-  served as before.
+* An @MCP-Protocol-Version@ header other than @2025-06-18@ (the revision
+  @initialize@ negotiates) or @2025-03-26@ (tolerated, because the
+  @2025-06-18@ transport tells servers to assume it when the header is
+  absent): @400@ with JSON-RPC error @-32600@ (data: @supported@ is
+  'sUPPORTED_LEGACY_PROTOCOL_VERSIONS', @requested@).  Without the header
+  the request is served as before.
 
 Modern era (@2026-07-28@), checked in this order:
 
@@ -438,7 +440,7 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
     legacyVersionError mb_id = case versionHeader of
         Right Nothing -> Nothing
         Right (Just v)
-            | v `elem` sUPPORTED_LEGACY_PROTOCOL_VERSIONS -> Nothing
+            | v `elem` legacyHeaderVersions -> Nothing
             | otherwise ->
                 Just $
                     legacyBadRequest
@@ -742,6 +744,14 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
                         Just handler_finalize -> do
                             handler_st' <- handler_finalize handler_st
                             return st{mcp_handler_state = handler_st'}
+
+{- | The @MCP-Protocol-Version@ values a legacy request may carry: the
+revision @initialize@ negotiates ('sUPPORTED_LEGACY_PROTOCOL_VERSIONS'), and
+@2025-03-26@, which the @2025-06-18@ transport itself tells servers to assume
+when the header is absent, so naming it explicitly is tolerated too.
+-}
+legacyHeaderVersions :: [Text]
+legacyHeaderVersions = sUPPORTED_LEGACY_PROTOCOL_VERSIONS <> ["2025-03-26"]
 
 -- | The rest of an accepted @subscriptions\/listen@ stream: a keep-alive
 -- comment every 15 seconds, until the client closes the connection.
