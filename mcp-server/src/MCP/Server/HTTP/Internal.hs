@@ -638,7 +638,7 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
         -- processMethod).
         (res, err_data) <-
             runHandler legacy_context $
-                (,) <$> processMethod True method params <*> takeErrorData
+                processMethod True method params >>= \r -> (,) r <$> takeErrorData r
 
         -- Log the response if debug level
         logDebug ("[response] " <> BSL.fromStrict (encodeUtf8 method) <> " -> ") $
@@ -708,7 +708,8 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
                                     Right ci_resp -> do
                                         (result, cont_data) <-
                                             runHandler legacy_context $
-                                                (,) <$> runExceptT (ci_cont ci_resp) <*> takeErrorData
+                                                runExceptT (ci_cont ci_resp) >>= \r ->
+                                                    (,) r <$> either (const (pure Nothing)) takeErrorData r
                                         case result of
                                             Left err -> resultStream req_id (ProcessServerError err) Nothing
                                             Right response -> resultStream req_id response cont_data

@@ -157,7 +157,7 @@ serveStdio h_in h_out initial_state = do
         ((res, err_data), new_st) <-
             flip runStateT cur_st $
                 withRequestContext ctx $
-                    (,) <$> processMethod initialized method params <*> takeErrorData
+                    processMethod initialized method params >>= \r -> (,) r <$> takeErrorData r
         writeIORef state_ref new_st
 
         -- A successful initialize sets the context of every later legacy
@@ -281,7 +281,10 @@ serveStdio h_in h_out initial_state = do
                     cur_st <- readIORef state_ref
                     ((cont_result, cont_data), new_st) <-
                         runStateT
-                            (withRequestContext ctx ((,) <$> runExceptT (ci_cont result) <*> takeErrorData))
+                            ( withRequestContext ctx $
+                                runExceptT (ci_cont result) >>= \r ->
+                                    (,) r <$> either (const (pure Nothing)) takeErrorData r
+                            )
                             cur_st
                     writeIORef state_ref new_st
                     case cont_result of

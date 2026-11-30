@@ -961,11 +961,13 @@ data MCPServerState = MCPServerState
     -- 'initMCPServerState' sets 'CachePrivate': results may then only be
     -- reused within one authorization context.  Set 'CachePublic' only when
     -- the cacheable results are the same for every user.
-    , mcp_error_data :: Maybe Aeson.Value
-    -- ^ The @data@ member of the JSON-RPC error the current request ends
-    -- with, set by 'rpcErrorWithData' and the helpers built on it.  The
-    -- transports read and clear it after each handler call ('takeErrorData'),
-    -- so it never outlives the request.
+    , mcp_error_data :: Maybe (Int, Text, Aeson.Value)
+    -- ^ The @data@ member set by 'rpcErrorWithData' (and the helpers built
+    -- on it), together with the code and message of the error it belongs
+    -- to.  The transports read and clear it after each handler call
+    -- ('takeErrorData') and attach it only when the request ends with
+    -- exactly that error, so it never outlives the request and never
+    -- lands on a different error.
     }
 
 {- | Normalize @_meta@ fields in JSON-RPC responses.
@@ -1023,23 +1025,31 @@ handlers return the result as usual:
 handler params = rpcErrorWithData iNVALID_PARAMS \"Unknown region\" (object [\"region\" .= r])
 @
 
-The data is attached only when the request does end with this
-'ProcessRPCError'.
+The data is bound to this code and message: it is attached only when the
+request ends with a 'ProcessRPCError' with the same code and message (a
+handler that inspects the result and returns another error, or a declining
+'fallbackHandler' after which the library answers @-32601@, sends no
+stale @data@).  The last call wins.
 -}
 rpcErrorWithData :: Int -> Text -> Aeson.Value -> MCPServerT (ProcessResult a)
 rpcErrorWithData code msg err_data = do
-    modify $ \st -> st{mcp_error_data = Just err_data}
+    modify $ \st -> st{mcp_error_data = Just (code, msg, err_data)}
     return (ProcessRPCError code msg)
 
-{- | Read and clear 'mcp_error_data'.  The transports call it after every
-handler call; applications that call 'processMethod' directly can use it
-to see the @data@ of a 'ProcessRPCError'.
+{- | Read and clear 'mcp_error_data', and return its @data@ if the given
+result is the error it was set for (same code and message), 'Nothing'
+otherwise.  The transports call it after every handler call; applications
+that call 'processMethod' directly can use it to see the @data@ of a
+'ProcessRPCError'.
 -}
-takeErrorData :: StateT MCPServerState IO (Maybe Aeson.Value)
-takeErrorData = do
-    err_data <- gets mcp_error_data
+takeErrorData :: ProcessResult a -> StateT MCPServerState IO (Maybe Aeson.Value)
+takeErrorData res = do
+    stored <- gets mcp_error_data
     modify $ \st -> st{mcp_error_data = Nothing}
-    return err_data
+    return $ case (res, stored) of
+        (ProcessRPCError code msg, Just (code', msg', err_data))
+            | code == code' && msg == msg' -> Just err_data
+        _ -> Nothing
 
 {- | Answer a @resources\/read@ (or another request about a resource) for a
 URI that names no resource, with the error code of the request's era and
@@ -1047,15 +1057,15 @@ URI that names no resource, with the error code of the request's era and
 
 * 'ModernEra': @-32602@ (invalid params), as revision @2026-07-28@ requires
   (it forbids the former @-32002@).
-* 'LegacyEra' or no request context: @-32002@, the code of revision
-  @2025-06-18@.
+* 'LegacyEra' or no request context: @-32002@ ('rESOURCE_NOT_FOUND'), the
+  code of revision @2025-06-18@.
 -}
 resourceNotFound :: Text -> MCPServerT (ProcessResult a)
 resourceNotFound res_uri = do
     era <- maybe LegacyEra request_era <$> getRequestContext
     let code = case era of
             ModernEra -> iNVALID_PARAMS
-            LegacyEra -> sERVER_NOT_INITIALIZED
+            LegacyEra -> rESOURCE_NOT_FOUND
     rpcErrorWithData code "Resource not found" (object ["uri" Aeson..= res_uri])
 
 {- | The part of the given client capabilities that the client of the
@@ -1094,7 +1104,10 @@ given capabilities (see 'missingClientCapabilities' for how they are
 written and compared); otherwise answer with JSON-RPC error @-32021@
 ('mISSING_REQUIRED_CLIENT_CAPABILITY'), whose @data.requiredCapabilities@
 names the missing ones, as revision @2026-07-28@ requires.  On HTTP that
-error is sent with status @400@.
+error is sent with status @400@.  A legacy request (whose capabilities are
+known only on stdio, from @initialize@) gets the same @data@ with code
+@-32602@ (invalid params) instead, as @-32021@ does not exist in revision
+@2025-06-18@.
 
 @
 callToolHandler = Just $ \\params ->
@@ -1109,9 +1122,13 @@ requireClientCapabilities required action = do
     missing <- missingClientCapabilities required
     case missing of
         Nothing -> action
-        Just caps ->
+        Just caps -> do
+            era <- maybe LegacyEra request_era <$> getRequestContext
+            let code = case era of
+                    ModernEra -> mISSING_REQUIRED_CLIENT_CAPABILITY
+                    LegacyEra -> iNVALID_PARAMS
             rpcErrorWithData
-                mISSING_REQUIRED_CLIENT_CAPABILITY
+                code
                 "Missing required client capability"
                 (object ["requiredCapabilities" Aeson..= caps])
 

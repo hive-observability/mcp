@@ -39,6 +39,7 @@ import MCP.HTTPConformance (
     authTransport,
     send,
     simpleTransport,
+    sseMessages,
     statusOf,
  )
 import MCP.Server
@@ -46,7 +47,13 @@ import MCP.Server.HTTP.Internal
 import MCP.Server.Modern
 import MCP.StdioIntegration (sendMsg, withStdioServerState)
 import MCP.TestServer (TestUser (..), createTestAppWithJWT, initializeTestState)
-import MCP.TestUtils (createCallToolRequest, createInitializeRequest, createListToolsRequest, createSetLevelRequest)
+import MCP.TestUtils (
+    createCallToolRequest,
+    createInitializeRequest,
+    createListToolsRequest,
+    createReadResourceRequest,
+    createSetLevelRequest,
+ )
 import Network.HTTP.Types qualified as HTTP
 import Network.Wai (Application)
 import Network.Wai.Test (SResponse (..))
@@ -113,6 +120,9 @@ modernTools =
         pure (ProcessRPCError (-32042) "Open a URL first")
     , toolHandler "region-tool" (Just "Mirrors parameters into headers") regionSchema $ \_ ->
         pure (ProcessSuccess (toolTextResult ["routed"]))
+    , toolHandler "stale-data-tool" (Just "Sets error data, then fails differently") emptySchema $ \_ -> do
+        _ <- resourceNotFound "res://gone"
+        pure (ProcessRPCError iNVALID_PARAMS "Something else")
     ]
   where
     emptySchema = InputSchema "object" Nothing Nothing
@@ -209,6 +219,9 @@ modernHandlers =
                             , "ttlMs" .= (60000 :: Int)
                             , "cacheScope" .= ("public" :: Text)
                             ]
+        "declines/after-check" -> do
+            _ <- requireClientCapabilities (object ["sampling" .= object []]) (pure (ProcessSuccess Aeson.Null))
+            pure Nothing
         "tasks/get" ->
             pure $ Just $ ProcessSuccess $ object ["resultType" .= ("task" :: Text), "taskId" .= ("t1" :: Text)]
         "custom/own-meta" ->
@@ -487,6 +500,7 @@ httpSpec t = describe (transport_name t) $ around (withModern t) $ do
                                 , "description" .= ("Mirrors parameters into headers" :: Text)
                                 , "inputSchema" .= regionSchema
                                 ]
+                           , tool "stale-data-tool" "Sets error data, then fails differently" []
                            ]
                     , "resultType" .= ("complete" :: Text)
                     , "ttlMs" .= (0 :: Int)
@@ -817,6 +831,28 @@ httpSpec t = describe (transport_name t) $ around (withModern t) $ do
             res <- expectResult =<< postModern env (modernReqMeta 65 "tools/call" ["name" .= ("sampling-tool" :: Text)] (metaWith (object ["sampling" .= object []])))
             field "isError" res `shouldBe` Just (Aeson.Bool False)
 
+    describe "error data" $ do
+        it "does not attach data to a different error" $ \env -> do
+            resp <- postModern env (modernReq 72 "tools/call" ["name" .= ("stale-data-tool" :: Text)])
+            (code, e) <- expectError 200 (num 72) resp
+            code `shouldBe` iNVALID_PARAMS
+            KM.lookup "data" e `shouldBe` Nothing
+        it "does not attach data to the -32601 after a declining fallback" $ \env -> do
+            resp <- postModern env (modernReq 73 "declines/after-check" [])
+            (code, e) <- expectError 404 (num 73) resp
+            code `shouldBe` mETHOD_NOT_FOUND
+            KM.lookup "data" e `shouldBe` Nothing
+        it "attaches data on the legacy SSE path" $ \env -> do
+            let legacy_hdrs = [("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream")]
+            resp <- postWith env legacy_hdrs (toJSON (createReadResourceRequest 74 "res://missing"))
+            statusOf resp `shouldBe` 200
+            case sseMessages resp of
+                [v] -> do
+                    (field "error" v >>= field "code") `shouldBe` Just (num rESOURCE_NOT_FOUND)
+                    (field "error" v >>= field "data") `shouldBe` Just (object ["uri" .= ("res://missing" :: Text)])
+                other -> expectationFailure ("expected one SSE message, got " <> show other)
+            mcp_error_data <$> readMVar (env_state env) `shouldReturn` Nothing
+
     describe "server-to-client requests" $ do
         it "answers ProcessClientInput with -32021 when the capability is missing" $ \env -> do
             resp <- postModern env (modernReq 70 "tools/call" ["name" .= ("ask-tool" :: Text)])
@@ -1096,6 +1132,22 @@ stdioSpec = describe "stdio transport" $ do
         sendMsg h_write (modern_ctx 4 (object ["elicitation" .= object []]))
         m4 <- recv h_read
         sc m4 "capabilitiesRaw" `shouldBe` Just (object ["elicitation" .= object []])
+
+    it "attaches error data on legacy requests and uses -32602 for missing capabilities" $ withServer $ \(h_read, h_write, _) -> do
+        sendMsg h_write (toJSON createInitializeRequest)
+        _ <- recv h_read
+        sendMsg h_write (toJSON (createReadResourceRequest 30 "res://missing"))
+        r <- recv h_read
+        (field "error" r >>= field "code") `shouldBe` Just (num rESOURCE_NOT_FOUND)
+        (field "error" r >>= field "data") `shouldBe` Just (object ["uri" .= ("res://missing" :: Text)])
+        -- The client's initialize declared no sampling capability.
+        sendMsg h_write (toJSON (createCallToolRequest 31 "sampling-tool" []))
+        c <- recv h_read
+        (field "error" c >>= field "code") `shouldBe` Just (num iNVALID_PARAMS)
+        (field "error" c >>= field "data") `shouldBe` Just (object ["requiredCapabilities" .= object ["sampling" .= object []]])
+        sendMsg h_write (toJSON (createCallToolRequest 32 "stale-data-tool" []))
+        d <- recv h_read
+        (field "error" d >>= field "data") `shouldBe` Nothing
 
     it "acknowledges subscriptions/listen" $ withServer $ \(h_read, h_write, _) -> do
         sendMsg h_write (modernReq 5 "subscriptions/listen" ["notifications" .= object ["toolsListChanged" .= True]])

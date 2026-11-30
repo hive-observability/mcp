@@ -331,7 +331,7 @@ runModernRequest mthd params
                 else ModernReply (Left methodNotFound)
     | otherwise = do
         res <- processMethod True mthd params
-        err_data <- takeErrorData
+        err_data <- takeErrorData res
         st <- get
         ModernReply <$> case res of
             ProcessSuccess v -> return $ Right $ modernResultValue st mthd v
@@ -341,8 +341,6 @@ runModernRequest mthd params
                 return $ Left $ JSONRPCErrorInfo iNTERNAL_ERROR err Nothing
             ProcessClientInput ci_mthd _ _ -> do
                 err <- clientInputUnsupported ci_mthd
-                -- Data set while computing the error must not leak out.
-                _ <- takeErrorData
                 return (Left err)
   where
     methodNotFound = JSONRPCErrorInfo mETHOD_NOT_FOUND "Method not found" Nothing

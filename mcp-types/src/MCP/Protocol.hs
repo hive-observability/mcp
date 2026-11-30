@@ -115,6 +115,7 @@ module MCP.Protocol (
 
     -- ** Error codes
     sERVER_NOT_INITIALIZED,
+    rESOURCE_NOT_FOUND,
     hEADER_MISMATCH,
     mISSING_REQUIRED_CLIENT_CAPABILITY,
     uNSUPPORTED_PROTOCOL_VERSION,
@@ -1208,6 +1209,14 @@ resource that does not exist; revision @2026-07-28@ forbids emitting it.
 -}
 sERVER_NOT_INITIALIZED :: Int
 sERVER_NOT_INITIALIZED = -32002
+
+{- | JSON-RPC error code for a resource that does not exist in revisions up
+to @2025-11-25@ (-32002, the same number as 'sERVER_NOT_INITIALIZED').
+Revision @2026-07-28@ uses @-32602@ (invalid params) instead and forbids
+-32002.
+-}
+rESOURCE_NOT_FOUND :: Int
+rESOURCE_NOT_FOUND = -32002
 
 {- | @HeaderMismatch@ (-32020, revision @2026-07-28@): the HTTP headers of a
 request do not match its body, or a required header is missing or
