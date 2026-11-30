@@ -475,7 +475,9 @@ data RequestContext = RequestContext
     header with the bearer token on the authenticated transport, and
     cookies.  Do not log it as it is: the t'Show' instance of
     t'RequestContext' redacts credential-bearing headers (see
-    'redactCredentialHeaders'), the list itself does not.
+    'redactCredentialHeaders'), the list itself does not.  That redaction
+    is best-effort, by header name; an application that receives
+    credentials under other header names must not rely on it.
     -}
     }
     deriving (Eq)
@@ -503,9 +505,16 @@ instance Show RequestContext where
 
 {- | Replace the value of every credential-bearing header by
 @\"<redacted>\"@, keeping the header names and order.  A header counts as
-credential-bearing when its name, compared case-insensitively, is
-@Authorization@, @Proxy-Authorization@, @Cookie@ or @Set-Cookie@, or ends
-in @-Token@, @-Key@, @-Secret@ or @-Password@ (e.g. @X-Api-Key@).
+credential-bearing when its name, compared case-insensitively, contains
+@auth@, @token@, @secret@, @session@, @cookie@, @password@, @credential@,
+@apikey@ or @api-key@, or ends in @-key@.  This covers e.g.
+@Authorization@, @Proxy-Authorization@, @X-Forwarded-Authorization@,
+@Cookie@, @X-Session-Id@ and @X-Client-Key@, and redacts some harmless
+headers too.
+
+The redaction is best-effort, by header name only: an application that
+receives credentials under other header names must not rely on it, and
+must filter those headers itself before logging them.
 
 Use it before logging headers, e.g. those in 'request_http_headers'.
 -}
@@ -516,8 +525,9 @@ redactCredentialHeaders = map redact
         | isCredential (CI.foldedCase name) = (name, "<redacted>")
         | otherwise = (name, value)
     isCredential n =
-        n `elem` ["authorization", "proxy-authorization", "cookie", "set-cookie"]
-            || any (`BS.isSuffixOf` n) ["-token", "-key", "-secret", "-password"]
+        any (`BS.isInfixOf` n) credentialWords || "-key" `BS.isSuffixOf` n
+    credentialWords =
+        ["auth", "token", "secret", "session", "cookie", "password", "credential", "apikey", "api-key"]
 
 {- | A 'LegacyEra' context in which nothing is known.  The transports start
 from it; applications that call 'processMethod' directly (for example in

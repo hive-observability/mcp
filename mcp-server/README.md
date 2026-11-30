@@ -191,9 +191,10 @@ Inside a handler, `getCurrentUser` returns the authenticated user and
 era, the protocol version in effect, the client capabilities (typed, and the
 raw JSON for members the types do not model), the requested log level and
 the HTTP headers (unfiltered, so they include credentials such as the
-`Authorization` header; `show` of the context redacts them). Each is
-`Nothing` when the transport does not know it: the
-HTTP transports have no sessions, so they report the headers and the
+`Authorization` header; `show` of the context redacts them, best-effort by
+header name, so an application that receives credentials under other header
+names must not rely on it). Each is `Nothing` when the transport does not
+know it: the HTTP transports have no sessions, so they report the headers and the
 `MCP-Protocol-Version` header but not the client capabilities; the stdio
 transport reports what the client sent with `initialize`.
 

@@ -430,6 +430,12 @@ redactionSpec = describe "redaction of credential headers" $ do
             , ("X-Api-Key", "secret-api-key")
             , ("X-Session-Token", "secret-session")
             , ("x-client-secret", "secret-client")
+            , ("X-Auth", "secret-x-auth")
+            , ("Authentication", "secret-authentication")
+            , ("apikey", "secret-apikey")
+            , ("X-Forwarded-Authorization", "Bearer secret-forwarded")
+            , ("X-Session-Id", "secret-session-id")
+            , ("Accept", "application/json, text/event-stream")
             , ("MCP-Protocol-Version", "2025-06-18")
             ]
         ctx = legacyRequestContext{request_http_headers = Just hdrs}
@@ -443,15 +449,35 @@ redactionSpec = describe "redaction of credential headers" $ do
                        , ("X-Api-Key", "<redacted>")
                        , ("X-Session-Token", "<redacted>")
                        , ("x-client-secret", "<redacted>")
+                       , ("X-Auth", "<redacted>")
+                       , ("Authentication", "<redacted>")
+                       , ("apikey", "<redacted>")
+                       , ("X-Forwarded-Authorization", "<redacted>")
+                       , ("X-Session-Id", "<redacted>")
+                       , ("Accept", "application/json, text/event-stream")
                        , ("MCP-Protocol-Version", "2025-06-18")
                        ]
 
     it "show does not contain any credential" $ do
         let shown = show ctx
-        filter (`isInfixOf` shown) ["secret-bearer", "secret-proxy", "secret-cookie", "secret-api-key", "secret-session", "secret-client"]
-            `shouldBe` []
+        let secrets =
+                [ "secret-bearer"
+                , "secret-proxy"
+                , "secret-cookie"
+                , "secret-api-key"
+                , "secret-session"
+                , "secret-client"
+                , "secret-x-auth"
+                , "secret-authentication"
+                , "secret-apikey"
+                , "secret-forwarded"
+                , "secret-session-id"
+                ]
+        filter (`isInfixOf` shown) secrets `shouldBe` []
         "<redacted>" `isInfixOf` shown `shouldBe` True
+        -- Harmless headers stay readable.
         "2025-06-18" `isInfixOf` shown `shouldBe` True
+        "application/json, text/event-stream" `isInfixOf` shown `shouldBe` True
 
     it "keeps the real values readable through the field" $
         request_http_headers ctx `shouldBe` Just hdrs

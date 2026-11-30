@@ -30,7 +30,7 @@
   stdio transport the version and capabilities of `initialize`. Also new:
   `redactCredentialHeaders` (the `Show` instance of `RequestContext` uses it,
   as the headers include credentials such as `Authorization`; the field
-  itself is unfiltered), `legacyRequestContext`, `withRequestContext` (for
+  itself is unfiltered, and the redaction is best-effort by header name), `legacyRequestContext`, `withRequestContext` (for
   applications that call `processMethod` directly; it restores the previous
   context on exit, so it nests), `MCP.Server.HTTP.Internal.httpRequestContext`
   and the `MCPServerState` field `mcp_request_context`. The stdio transport
@@ -47,10 +47,11 @@
   own handler is `Nothing`) and answers it with `Just` a result, or declines
   with `Nothing`, in which case the request is answered as before: `-32601`
   (method not found), or, for a built-in method whose handler is unset and
-  whose params are malformed, `-32602` (invalid params). It never shadows a built-in method whose handler is set,
-  nor `initialize`, `ping` and `logging/setLevel`; on stdio the
-  initialization gate applies to it. It runs in `MCPServerT` with
-  `getCurrentUser` and `getRequestContext` available, on both HTTP
+  whose params are malformed, `-32602` (invalid params). It never shadows a
+  built-in method whose handler is set, nor `initialize`, `ping` and
+  `logging/setLevel`; on stdio the initialization gate applies to it. It
+  runs in `MCPServerT` with `getCurrentUser` and `getRequestContext`
+  available, on both HTTP
   transports and stdio, and its results are post-processed like the
   built-in ones. `defaultProcessHandlers` leaves it `Nothing`, so nothing
   changes until an application sets it.
