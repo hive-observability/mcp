@@ -373,7 +373,9 @@ initialization status, handler state, and capability declarations.
 -}
 data MCPServerState = MCPServerState
     { mcp_server_initialized :: Bool
-    -- ^ Whether initialize has been called
+    -- ^ Whether @initialize@ has been called.  Gates requests on the stdio
+    -- transport; on the HTTP transports it only decides when
+    -- 'mcp_handler_init' runs (see 'processMethod').
     , mcp_handler_state :: MCPHandlerState
     -- ^ Current handler state for this session
     , mcp_current_user :: Maybe MCPHandlerUser
@@ -448,10 +450,26 @@ allowedWithoutParams =
 {- | Route an incoming JSON-RPC method to the appropriate handler.
 
 This is the transport-agnostic core of the MCP server, used by both
-the HTTP and stdio transports.  It enforces initialization order
-(only @\"ping\"@ and @\"initialize\"@ are accepted before the server
-has been initialized) and parses method parameters before delegating
-to the 'ProcessHandlers'.
+the HTTP and stdio transports.  It parses method parameters before
+delegating to the 'ProcessHandlers'.
+
+The 'Bool' says whether the client sending this request has initialized
+the connection.  When it is 'False', only @\"ping\"@ and @\"initialize\"@
+are accepted and every other method is answered with @-32002@
+('sERVER_NOT_INITIALIZED').  How the transports pass it:
+
+* __stdio__ ('MCP.Server.Stdio.serveStdio'): one process serves one client,
+  so it passes 'mcp_server_initialized', which @initialize@ sets.  The
+  lifecycle gate applies.
+* __HTTP__ (both transports in "MCP.Server.HTTP"): always 'True'.  There are
+  no sessions, so the process-wide flag would let one client's
+  @initialize@ open the server for every other client, and after a restart
+  turn away every connected client until some client initializes again.
+  This is a protocol-lifecycle check, not access control: authentication
+  on the authenticated transport is checked on every request regardless.
+
+Applications that call 'processMethod' directly (for example in tests)
+choose the gate the same way.
 -}
 processMethod :: Bool -> Text -> Aeson.Value -> StateT MCPServerState IO (ProcessResult Aeson.Value)
 processMethod False mthd _ | not $ mthd `Set.member` allowedWithoutInitialization = server_not_initialized

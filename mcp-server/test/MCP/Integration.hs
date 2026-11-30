@@ -278,50 +278,52 @@ errorHandlingSpec = describe "Error Handling" $ do
                         createJSONRPCRequest Nothing (1 :: Int) "ping" large_value
             mcpPostRequestOk headers large_json
 
--- | Test that methods are rejected before initialization
+{- | The HTTP transports have no sessions, so methods are processed without a
+prior @initialize@ (the stdio transport still enforces it, see
+"MCP.StdioIntegration")
+-}
 preInitializationSpec :: SpecWith (AuthServer.JWTSettings, Application)
-preInitializationSpec = describe "Pre-Initialization Enforcement" $ do
-    it "rejects tools/list before initialization" $
+preInitializationSpec = describe "No Initialization Gate on HTTP" $ do
+    it "processes tools/list without initialization" $
         withAuthenticatedRequest $ \headers -> do
             let req = toJSON $ createListToolsRequest 1
             resp <- mcpPostRequest headers req
-            withValidJSONRPCErrorResponse resp 1 $ \err_info ->
-                code err_info `shouldBe` sERVER_NOT_INITIALIZED
+            withValidJSONRPCResponse resp 1 $ \(ListToolsResult{tools = ls_tools}) ->
+                length ls_tools `shouldBe` length availableTools
 
-    it "rejects tools/call before initialization" $
+    it "processes tools/call without initialization" $
         withAuthenticatedRequest $ \headers -> do
             let req = toJSON $ createCallToolRequest 1 "addition-tool" [("arg1", toJSON (1 :: Int)), ("arg2", toJSON (2 :: Int))]
             resp <- mcpPostRequest headers req
-            withValidJSONRPCErrorResponse resp 1 $ \err_info ->
-                code err_info `shouldBe` sERVER_NOT_INITIALIZED
+            withValidJSONRPCResponse resp 1 $ validateToolCallResponse (toJSON (3 :: Int))
 
-    it "rejects resources/list before initialization" $
+    it "processes resources/list without initialization" $
         withAuthenticatedRequest $ \headers -> do
             let req = toJSON $ createListResourcesRequest 1
             resp <- mcpPostRequest headers req
-            withValidJSONRPCErrorResponse resp 1 $ \err_info ->
-                code err_info `shouldBe` sERVER_NOT_INITIALIZED
+            withValidJSONRPCResponse resp 1 $ \(ListResourcesResult{resources = ls_resources}) ->
+                length ls_resources `shouldBe` length availableResources
 
-    it "rejects prompts/list before initialization" $
+    it "processes prompts/list without initialization" $
         withAuthenticatedRequest $ \headers -> do
             let req = toJSON $ createPromptListRequest 1
             resp <- mcpPostRequest headers req
-            withValidJSONRPCErrorResponse resp 1 $ \err_info ->
-                code err_info `shouldBe` sERVER_NOT_INITIALIZED
+            withValidJSONRPCResponse resp 1 $ \(ListPromptsResult{prompts = ls_prompts}) ->
+                length ls_prompts `shouldBe` length availablePrompts
 
-    it "rejects resources/templates/list before initialization" $
+    it "processes resources/templates/list without initialization" $
         withAuthenticatedRequest $ \headers -> do
             let req = toJSON $ createListResourceTemplatesRequest 1
             resp <- mcpPostRequest headers req
-            withValidJSONRPCErrorResponse resp 1 $ \err_info ->
-                code err_info `shouldBe` sERVER_NOT_INITIALIZED
+            withValidJSONRPCResponse resp 1 $ \(ListResourceTemplatesResult{resourceTemplates = templates}) ->
+                length templates `shouldBe` length availableResourceTemplates
 
-    it "rejects completion/complete before initialization" $
+    it "processes completion/complete without initialization" $
         withAuthenticatedRequest $ \headers -> do
             let req = toJSON $ createCompleteRequest 1 "code-review" "code" ""
             resp <- mcpPostRequest headers req
-            withValidJSONRPCErrorResponse resp 1 $ \err_info ->
-                code err_info `shouldBe` sERVER_NOT_INITIALIZED
+            withValidJSONRPCResponse resp 1 $ \(CompleteResult{completion = CompletionResult{values = vals}}) ->
+                vals `shouldBe` completionValues
 
     it "allows ping before initialization" $
         withAuthenticatedRequest $ \headers -> do

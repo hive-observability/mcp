@@ -28,6 +28,7 @@ import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
 import Data.ByteString.Lazy.Char8 qualified as LBSC
 import Data.IntMap qualified as IM
+import Data.Map qualified as Map
 import Data.Maybe (mapMaybe)
 import Data.Text (Text)
 import MCP.Server
@@ -40,7 +41,9 @@ import MCP.TestServer (
  )
 import MCP.TestUtils (
     createCallToolRequest,
+    createInitializeRequest,
     createInitializedNotification,
+    createListToolsRequest,
     createPingRequest,
     toRequestId,
  )
@@ -120,17 +123,14 @@ conformanceHandlers =
 newState :: IO (MVar MCPServerState)
 newState =
     newMVar $
-        (`withInitialized` True) $
-            initMCPServerState
-                initializeTestState
-                mb_handler_init
-                mb_handler_finalize
-                (ServerCapabilities Nothing Nothing Nothing (Just (ToolsCapability Nothing)) Nothing Nothing)
-                (Implementation "conformance-server" "1.0.0" Nothing)
-                Nothing
-                conformanceHandlers
-  where
-    withInitialized st b = st{mcp_server_initialized = b}
+        initMCPServerState
+            initializeTestState
+            mb_handler_init
+            mb_handler_finalize
+            (ServerCapabilities Nothing Nothing Nothing (Just (ToolsCapability Nothing)) Nothing Nothing)
+            (Implementation "conformance-server" "1.0.0" Nothing)
+            Nothing
+            conformanceHandlers
 
 -- ---------------------------------------------------------------------------
 -- Request helpers
@@ -219,6 +219,7 @@ httpConformanceSpec :: Spec
 httpConformanceSpec = describe "Streamable HTTP conformance (2025-06-18)" $ do
     forM_ [authTransport, simpleTransport] transportSpec
     authOnlySpec
+    lifecycleSpec
 
 -- | Builds a fresh state and application for each test.
 withTransport :: Transport -> ((Application, [HTTP.Header], MVar MCPServerState) -> IO a) -> IO a
@@ -414,3 +415,70 @@ authOnlySpec = describe "authenticated HTTP transport, unauthenticated requests"
         it "answers an invalid token with 401" $ \(app, _, _) -> do
             resp <- postJSON app [("Authorization", "Bearer not-a-token")] (toJSON createPingRequest)
             statusOf resp `shouldBe` 401
+
+-- | The HTTP transports do not gate requests on a process-wide @initialize@.
+lifecycleSpec :: Spec
+lifecycleSpec = describe "lifecycle on HTTP" $ do
+    forM_ [authTransport, simpleTransport] $ \t ->
+        describe (transport_name t) $ around (withTransport t) $ do
+            it "processes a request on a fresh server without a prior initialize" $ \(app, auth, st) -> do
+                resp <- postJSON app auth (toJSON $ createListToolsRequest 1)
+                statusOf resp `shouldBe` 200
+                case sseMessages resp of
+                    [v] | Aeson.Success (JSONRPCResponse _ rid _) <- Aeson.fromJSON v ->
+                        rid `shouldBe` toRequestId (1 :: Int)
+                    other -> expectationFailure ("expected a response, got " <> show other)
+                mcp_server_initialized <$> readMVar st `shouldReturn` False
+
+            it "keeps serving after a restart without anyone re-initializing" $ \(app, auth, st) -> do
+                -- Before the restart, a client initializes.
+                _ <- postJSON app auth (toJSON createInitializeRequest)
+                mcp_server_initialized <$> readMVar st `shouldReturn` True
+                -- A restart: the process comes back with fresh state, the
+                -- client goes on without sending initialize again.
+                st' <- newState
+                (app', auth') <- transport_app t st'
+                let add_args = [("arg1", toJSON (2 :: Int)), ("arg2", toJSON (3 :: Int))]
+                resp <- postJSON app' auth' (toJSON $ createCallToolRequest 2 "addition-tool" add_args)
+                statusOf resp `shouldBe` 200
+                case sseMessages resp of
+                    [v] | Aeson.Success (JSONRPCResponse _ _ res) <- Aeson.fromJSON v ->
+                        case Aeson.fromJSON res of
+                            Aeson.Success (CallToolResult{structuredContent = sc}) ->
+                                sc `shouldBe` Just (Map.fromList [("result", toJSON (5 :: Int))])
+                            Aeson.Error e -> expectationFailure e
+                    other -> expectationFailure ("expected a response, got " <> show other)
+
+    describe "authenticated HTTP transport, interleaved clients" $
+        around (withTransport authTransport) $
+            it "serves two clients, only one of which initialized, each as itself" $ \(app, auth_a, st) -> do
+                -- The authenticated app was built with its own key; mint a
+                -- second client's token against an app sharing the state.
+                key <- AuthServer.generateKey
+                let jwt_cfg = AuthServer.defaultJWTSettings key
+                    ctx = AuthServer.defaultCookieSettings :. jwt_cfg :. EmptyContext
+                    app_b = serveWithContext (Proxy @MCPAPI) ctx (mcpAPI st)
+                auth_b <- authHeaders jwt_cfg "client-b"
+                init_a <- postJSON app auth_a (toJSON createInitializeRequest)
+                statusOf init_a `shouldBe` 200
+                accepted <- postJSON app auth_a (toJSON createInitializedNotification)
+                statusOf accepted `shouldBe` 202
+                -- Client B never initializes, A and B alternate.
+                let clients =
+                        [ (app_b, auth_b, "client-b")
+                        , (app, auth_a, "conformance-user")
+                        , (app_b, auth_b, "client-b")
+                        ]
+                forM_ clients $
+                    \(app_x, auth_x, expected :: Text) -> do
+                        resp <- postJSON app_x auth_x (toJSON $ createCallToolRequest 3 "current-user-tool" [])
+                        case sseMessages resp of
+                            [v] | Aeson.Success (JSONRPCResponse _ _ res) <- Aeson.fromJSON v ->
+                                case Aeson.fromJSON res of
+                                    Aeson.Success (CallToolResult{structuredContent = sc}) ->
+                                        sc `shouldBe` Just (Map.fromList [("result", toJSON expected)])
+                                    Aeson.Error e -> expectationFailure e
+                            other -> expectationFailure ("expected a response, got " <> show other)
+                -- A's initialize set the process-wide flag, which no request
+                -- depended on.
+                mcp_server_initialized <$> readMVar st `shouldReturn` True

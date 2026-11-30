@@ -59,6 +59,17 @@
     frames are byte-for-byte what they were; a wrong or missing
     `Content-Type` gets `415`; an `Accept` header that excludes
     `text/event-stream` gets `406`; a path below `/mcp` gets `404`.
+- The HTTP transports no longer gate requests on `initialize`. They have no
+  sessions, so the process-wide `mcp_server_initialized` flag was wrong
+  there: one client's `initialize` opened the server for every client, and
+  after a restart every connected client got `-32002` until some client sent
+  `initialize` again. They now call `processMethod True`, so every request is
+  processed whether or not `initialize` was seen. This is a lifecycle check,
+  not access control: the authenticated transport still authenticates every
+  request. `initialize` still sets `mcp_server_initialized`, and that flag
+  still decides when `mcp_handler_init` runs. The stdio transport, where one
+  process serves one client, keeps the gate. `processMethod`'s signature is
+  unchanged; its haddock describes how each transport passes the flag.
 
 ### Fixed
 - `withToolHandlers` answers a `tools/call` for an unknown tool name with

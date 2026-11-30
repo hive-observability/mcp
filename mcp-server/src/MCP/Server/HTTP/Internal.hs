@@ -25,7 +25,8 @@ The core implements the Streamable HTTP transport of MCP revision
 
 * @POST@ with a JSON-RPC request: @200@, @Content-Type: text\/event-stream@,
   an SSE stream carrying the response (preceded by any server-to-client
-  request a handler makes through 'ProcessClientInput').
+  request a handler makes through 'ProcessClientInput').  Requests are not
+  gated on @initialize@ (there are no sessions to tie it to).
 * @POST@ with a JSON-RPC notification or response: @202 Accepted@, no body.
 * A body that is not JSON: @400@ with JSON-RPC error @-32700@; JSON that is
   not a single JSON-RPC message, or a request with a wrong @jsonrpc@ version
@@ -240,6 +241,11 @@ matches a pending server-to-client request (see 'ProcessClientInput') wakes
 the stream waiting for it.  A request is processed with 'processMethod' and
 answered with an SSE stream.  Authentication is not part of the core; the
 authenticated transport checks it before calling here.
+
+The HTTP transports have no sessions, so requests are not gated on
+'mcp_server_initialized': a request is processed whether or not any client
+has sent @initialize@ (see 'processMethod').  The flag is still set by
+@initialize@ and still decides when @mcp_handler_init@ runs.
 -}
 handleMCPHTTPRequest ::
     MVar MCPServerState ->
@@ -362,9 +368,14 @@ handleMCPHTTPRequest state_var mb_user MCPHTTPRequest{..}
         -- Set mcp_current_user while the handler runs, then clear it
         -- before releasing the shared state. Handlers read this via
         -- getCurrentUser.
+        --
+        -- HTTP has no sessions: mcp_server_initialized is shared by every
+        -- client of the process, so it says nothing about the client sending
+        -- this request. Requests are processed as if initialized (see
+        -- processMethod).
         res <-
             modifyMVar state_var $
-                runWithCurrentUser (processMethod server_initialized method params)
+                runWithCurrentUser (processMethod True method params)
 
         -- Log the response if debug level
         logDebug ("[response] " <> BSL.fromStrict (encodeUtf8 method) <> " -> ") $

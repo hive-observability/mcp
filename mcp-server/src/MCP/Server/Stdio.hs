@@ -41,6 +41,10 @@ the process boundary provides authentication.
 
 The server runs until EOF is reached on the input handle.
 
+One process serves one client, so the lifecycle is enforced: until the
+client has sent @initialize@, every request but @ping@ and @initialize@ is
+answered with @-32002@ (see 'processMethod').
+
 __Note:__ When a handler returns 'ProcessClientInput', the server writes a
 request to the client and blocks on the input handle until a response
 arrives.  There is no timeout — if the client never responds, the server

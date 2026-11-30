@@ -176,16 +176,16 @@ endpointsSpec = describe "Endpoints" $ do
             mcpPostRequestOk headers req
 
 -- ---------------------------------------------------------------------------
--- Pre-initialization tests
+-- Lifecycle tests
 -- ---------------------------------------------------------------------------
 
 preInitializationSpec :: SpecWith ((), Application)
-preInitializationSpec = describe "Pre-Initialization Enforcement" $ do
-    it "rejects tools/list before initialization" $ do
+preInitializationSpec = describe "No Initialization Gate on HTTP" $ do
+    it "processes tools/list without initialization" $ do
         let req = toJSON $ createListToolsRequest 1
         resp <- mcpPostRequest headers req
-        withValidSimpleHTTPErrorResponse resp 1 $ \err_info ->
-            code err_info `shouldBe` sERVER_NOT_INITIALIZED
+        withValidSimpleHTTPResponse resp 1 $ \(ListToolsResult{tools = ls_tools}) ->
+            length ls_tools `shouldBe` length availableTools
 
     it "allows ping before initialization" $ do
         let req = toJSON createPingRequest
