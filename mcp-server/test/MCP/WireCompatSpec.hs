@@ -8,15 +8,22 @@ Maintainer:  <matti@dpella.io>, <lobo@dpella.io>
 
 Pins the exact bytes the test server sends for a few requests, so that a
 change to the library's types or routing that alters what existing clients
-receive fails here.  The expected bodies were taken from the library before
+receive fails here, on the authenticated HTTP transport, the simple HTTP
+transport and stdio.  The expected bodies were taken from the library before
 @extensions@, the request context and the catch-all handler were added.
 -}
 module MCP.WireCompatSpec (wireCompatSpec) where
 
 import Data.Aeson (encode, toJSON)
+import Data.ByteString.Char8 qualified as BS
 import Data.ByteString.Lazy qualified as LBS
+import Data.ByteString.Lazy.Char8 qualified as BSL
 import MCP.TestServer (TestUser (..), createTestAppWithJWT)
-import MCP.TestUtils (createInitializeRequest, createListToolsRequest)
+import MCP.Server.HTTP (simpleHttpApp)
+import MCP.SimpleHTTPIntegration (createSimpleHTTPTestState)
+import MCP.StdioIntegration (withStdioServer)
+import MCP.TestUtils (createInitializeRequest, createInitializedNotification, createListToolsRequest)
+import System.IO (hFlush)
 import Network.HTTP.Types qualified as HTTP
 import Network.Wai (Application, defaultRequest, requestHeaders, requestMethod)
 import Network.Wai.Test (SRequest (..), SResponse (..), runSession, setPath, srequest)
@@ -39,6 +46,37 @@ wireCompatSpec = describe "Wire compatibility" $ do
             postToTestServer
                 "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"skills/list\",\"params\":{}}"
         simpleBody resp `shouldBe` expectedMethodNotFound
+
+    describe "simple HTTP transport" $ do
+        it "answers initialize, tools/list and an unknown method with the same bytes as before" $ do
+            state_var <- createSimpleHTTPTestState
+            let app = simpleHttpApp state_var
+                hdrs =
+                    [ ("Content-Type", "application/json")
+                    , ("Accept", "application/json, text/event-stream")
+                    ]
+            bodies <- mapM (fmap simpleBody . send app hdrs) [initializeBytes, toolsListBytes, unknownMethodBytes]
+            bodies `shouldBe` [expectedInitialize, expectedToolsList, expectedMethodNotFound]
+
+    describe "stdio transport" $ do
+        it "answers initialize, tools/list and an unknown method with the same bytes as before" $
+            withStdioServer $ \(h_read, h_write) -> do
+                let exchange bytes = do
+                        BSL.hPut h_write (bytes <> "\n")
+                        hFlush h_write
+                        BS.hGetLine h_read
+                init_line <- exchange initializeBytes
+                BSL.hPut h_write (encode (toJSON createInitializedNotification) <> "\n")
+                hFlush h_write
+                tools_line <- exchange toolsListBytes
+                unknown_line <- exchange unknownMethodBytes
+                [init_line, tools_line, unknown_line]
+                    `shouldBe` [expectedStdioInitialize, expectedStdioToolsList, expectedStdioMethodNotFound]
+
+initializeBytes, toolsListBytes, unknownMethodBytes :: LBS.ByteString
+initializeBytes = encode (toJSON createInitializeRequest)
+toolsListBytes = encode (toJSON (createListToolsRequest 2))
+unknownMethodBytes = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"skills/list\",\"params\":{}}"
 
 -- | POST a body to @/mcp@ of the test server (authenticated transport).
 postToTestServer :: LBS.ByteString -> IO SResponse
@@ -92,3 +130,23 @@ expectedMethodNotFound :: LBS.ByteString
 expectedMethodNotFound =
     "event: message\ndata:{\"error\":{\"code\":-32601\
     \,\"message\":\"Method not found\"},\"id\":3,\"jsonrpc\":\"2.0\"}\n\n"
+
+-- | The stdio transport sends the same JSON as the SSE @data:@ line, unframed.
+ssePayload :: LBS.ByteString -> BS.ByteString
+ssePayload sse =
+    LBS.toStrict $
+        LBS.dropEnd 2 $
+            LBS.drop (LBS.length "event: message\ndata:") sse
+
+expectedStdioInitialize :: BS.ByteString
+expectedStdioInitialize =
+    "{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":{\"capabilities\":{\"completions\":{},\
+    \\"logging\":{},\"prompts\":{},\"resources\":{},\"tools\":{\"listChanged\":true}},\
+    \\"protocolVersion\":\"2025-06-18\",\"serverInfo\":{\"name\":\"test-server-stdio\",\
+    \\"version\":\"1.0.0\"}}}"
+
+expectedStdioToolsList :: BS.ByteString
+expectedStdioToolsList = ssePayload expectedToolsList
+
+expectedStdioMethodNotFound :: BS.ByteString
+expectedStdioMethodNotFound = ssePayload expectedMethodNotFound
