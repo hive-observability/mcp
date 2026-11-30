@@ -349,7 +349,10 @@ established).  The method set of the modern era is decided here, before
   \"one gated behind a server capability the server did not advertise\":
   without @listChanged@ or @resources.subscribe@ there is nothing to
   listen to); then @-32602@ unless @params.notifications@ is an object
-  (the filter is required); then 'ModernListen';
+  whose known members have the schema's types (@toolsListChanged@,
+  @promptsListChanged@, @resourcesListChanged@: booleans;
+  @resourceSubscriptions@: an array of strings; unknown members are
+  ignored); then 'ModernListen';
 * anything else: the handlers, as 'processMethod' routes them (the
   'fallbackHandler' is consulted exactly when the library has no handler of
   its own for the method, e.g. for extension methods; never gated on
@@ -371,7 +374,9 @@ runModernRequest mthd params
         lifetime <- gets mcp_listen_max_lifetime_ms
         return $ case params of
             _ | not (hasSubscribableCapability caps) -> ModernReply (Left methodNotFound)
-            Aeson.Object o | Just (Aeson.Object _) <- KM.lookup "notifications" o -> ModernListen lifetime
+            Aeson.Object o | Just (Aeson.Object f) <- KM.lookup "notifications" o -> case filterProblem f of
+                Nothing -> ModernListen lifetime
+                Just why -> ModernReply (Left (JSONRPCErrorInfo iNVALID_PARAMS ("Invalid params: " <> why) Nothing))
             _ ->
                 ModernReply $
                     Left $
@@ -399,6 +404,27 @@ runModernRequest mthd params
                 return (Left err)
   where
     methodNotFound = JSONRPCErrorInfo mETHOD_NOT_FOUND "Method not found" Nothing
+    -- The schema's SubscriptionFilter: three optional booleans and an
+    -- optional list of resource URIs; unknown members are ignored.
+    filterProblem f =
+        case [ "params.notifications." <> k <> " must be " <> expected
+             | (k, expected, ok) <-
+                [ ("toolsListChanged", "a boolean", isBool)
+                , ("promptsListChanged", "a boolean", isBool)
+                , ("resourcesListChanged", "a boolean", isBool)
+                , ("resourceSubscriptions", "an array of strings", isStrings)
+                ]
+             , Just v <- [KM.lookup (Key.fromText k) f]
+             , not (ok v)
+             ] of
+            (why : _) -> Just why
+            [] -> Nothing
+    isBool = \case
+        Aeson.Bool _ -> True
+        _ -> False
+    isStrings = \case
+        Aeson.Array a -> all (\case Aeson.String _ -> True; _ -> False) a
+        _ -> False
     isResultShape = \case
         Aeson.Object _ -> True
         Aeson.Null -> True

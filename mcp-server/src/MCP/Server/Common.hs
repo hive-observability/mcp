@@ -484,7 +484,7 @@ initMCPServerState init_state handler_init handler_finalize server_caps impl ins
         , mcp_origin_policy = OriginRejectAll
         , mcp_cache_policy = const defaultCachePolicy
         , mcp_error_data = Nothing
-        , mcp_listen_max_lifetime_ms = Just 900000
+        , mcp_listen_max_lifetime_ms = Just 1800000
         }
 
 {- | The caching hints of one method's results (revision @2026-07-28@), see
@@ -1181,7 +1181,12 @@ data MCPServerState = MCPServerState
     -- stream (revision @2026-07-28@, HTTP) stays open at most before the
     -- server ends it gracefully (the JSON-RPC response to the listen
     -- request, after which a client may listen again); 'Nothing' for no
-    -- limit.  'initMCPServerState' sets 15 minutes.  Each open stream holds
+    -- limit.  'initMCPServerState' sets 30 minutes: clients reopen a
+    -- stream the server closes, and some limit how often they do (Claude
+    -- Code documents waiting about six hours after five reopens within an
+    -- hour of streams that stayed open longer than ten seconds), so the
+    -- default stays at two server-side closures an hour, leaving room for
+    -- network drops.  Each open stream holds
     -- one connection and one thread; the library sends no change
     -- notifications on it yet, only keep-alive comments every 15 seconds.
     -- The stdio transport sends the acknowledgement only and ignores this.

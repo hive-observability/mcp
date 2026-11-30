@@ -1249,9 +1249,24 @@ listenSpec = describe "subscriptions/listen" $ do
         it ("requires a notifications object (" <> transport_name t <> ")") $ do
             (st, _) <- newModernState
             (app, auth) <- transport_app t st
-            forM_ [[], ["notifications" .= True]] $ \ps -> do
+            forM_
+                [ []
+                , ["notifications" .= True]
+                , ["notifications" .= object ["toolsListChanged" .= ("yes" :: Text)]]
+                , ["notifications" .= object ["resourceSubscriptions" .= (5 :: Int)]]
+                , ["notifications" .= object ["resourceSubscriptions" .= [toJSON (1 :: Int)]]]
+                , ["notifications" .= object ["promptsListChanged" .= Aeson.Null]]
+                ]
+                $ \ps -> do
                 resp <- send app HTTP.methodPost "/mcp" (modernHeaders "subscriptions/listen" Nothing <> auth) (encode (modernReq 91 "subscriptions/listen" ps))
                 errorCodeOf 200 (num 91) resp `shouldReturn` iNVALID_PARAMS
+    it "ignores unknown filter members and defaults to a 30-minute lifetime" $ do
+        (st, _) <- newModernState
+        mcp_listen_max_lifetime_ms <$> readMVar st `shouldReturn` Just 1800000
+        let req = modernReq 92 "subscriptions/listen" ["notifications" .= object ["toolsListChanged" .= True, "resourceSubscriptions" .= ["file:///a" :: Text], "futureThing" .= (1 :: Int)]]
+        resp <- core st (modernHeaders "subscriptions/listen" Nothing) req
+        HTTP.statusCode (mcp_http_status resp) `shouldBe` 200
+        lookup "Content-Type" (mcp_http_response_headers resp) `shouldBe` Just "text/event-stream"
     it "ends the subscription gracefully when its lifetime has passed" $ do
         (st, _) <- newModernState
         modifyMVar_ st $ \s -> pure s{mcp_listen_max_lifetime_ms = Just 1}
