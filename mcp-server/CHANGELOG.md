@@ -8,14 +8,8 @@
   `Auth MCPAuth MCPHandlerUser`, where `MCPAuth :: [Type]` is a new open type
   family exported from `MCP.Server.Common` (and `MCP.Server`). The library
   provides no instance, so any scheme with a `servant-auth-server` `IsAuth`
-  instance can be plugged in (for example an opaque-token lookup).
-
-### Fixed
-- The test suite and the example server compile again: both now declare
-  `type instance MCPAuth = '[JWT]`.
-- Documentation (READMEs, haddocks, package description) describes `MCPAuth`
-  and no longer refers to the HTTP transport as JWT-only or to the
-  nonexistent module `MCP.Server.SimpleHTTP`.
+  instance can be plugged in (for example an opaque-token lookup). The
+  READMEs, haddocks and package description document the new requirement.
 
 ### Migration
 - Applications serving `MCPAPI` must add exactly one instance. To keep the

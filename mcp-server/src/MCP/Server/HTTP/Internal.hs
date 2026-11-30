@@ -12,8 +12,8 @@ Shared internals for HTTP-based MCP transports.
 
 This module contains the SSE framing types and the core request handler
 used by both HTTP transports in "MCP.Server.HTTP": the authenticated
-'MCP.Server.HTTP.MCPAPI' (scheme chosen by 'MCPAuth') and the
-unauthenticated 'MCP.Server.HTTP.simpleHttpApp'.  The transports handle
+transport t'MCP.Server.HTTP.MCPAPI', whose scheme is chosen by 'MCPAuth',
+and the unauthenticated 'MCP.Server.HTTP.simpleHttpApp'.  The transports handle
 authentication and then delegate to 'handleMCPRequestCore'.
 -}
 module MCP.Server.HTTP.Internal (

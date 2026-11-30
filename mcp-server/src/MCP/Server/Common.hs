@@ -311,7 +311,7 @@ initMCPServerState init_state handler_init handler_finalize =
 processed.
 
 This reflects the @servant-auth@ result attached to the in-flight HTTP request
-(authenticated transport, 'MCP.Server.HTTP.MCPAPI') and is set per request
+(authenticated transport, t'MCP.Server.HTTP.MCPAPI') and is set per request
 before each handler runs.  It is the recommended way to derive identity
 inside a handler, unlike the one-shot
 'mcp_handler_init' hook, which only fires on the first @initialize@ call to
@@ -337,9 +337,9 @@ Users must provide a type instance before using the MCP server, e.g.
 type family MCPHandlerUser
 
 {- | Type family for the list of @servant-auth@ schemes accepted by the
-authenticated HTTP transport ('MCP.Server.HTTP.MCPAPI').
+authenticated HTTP transport, t'MCP.Server.HTTP.MCPAPI'.
 
-Applications that serve 'MCP.Server.HTTP.MCPAPI' must provide exactly one type
+Applications that serve t'MCP.Server.HTTP.MCPAPI' must provide exactly one type
 instance, otherwise @serveWithContext@ fails with a missing @AreAuths MCPAuth ...@
 instance.  To authenticate with JWT bearer tokens, as earlier versions of this
 library did unconditionally (needs @DataKinds@ and @TypeFamilies@):
