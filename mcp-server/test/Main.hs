@@ -17,6 +17,7 @@ import MCP.Integration qualified as Integration
 import MCP.RequestContextSpec qualified as RequestContextSpec
 import MCP.SimpleHTTPIntegration qualified as SimpleHTTPIntegration
 import MCP.StdioIntegration qualified as StdioIntegration
+import MCP.WireCompatSpec qualified as WireCompatSpec
 import Test.Hspec (describe, hspec)
 
 -- | Main function to run all tests
@@ -30,3 +31,4 @@ main = hspec $ do
         StdioIntegration.stdioIntegrationSpec
         RequestContextSpec.requestContextSpec
         FallbackHandlerSpec.fallbackHandlerSpec
+        WireCompatSpec.wireCompatSpec
