@@ -589,6 +589,39 @@ capabilityRevisionsSpec = do
                 , ("2026-07-28", claudeCodeCaps)
                 ]
 
+        it "decodes an extensions member that is not an object as absent" $
+            mapM_
+                ( \bad ->
+                    fromJSON (object ["roots" .= object [], "extensions" .= bad])
+                        `shouldBe` A.Success
+                            ( ClientCapabilities
+                                (Just (RootsCapability Nothing))
+                                Nothing
+                                Nothing
+                                Nothing
+                                Nothing
+                            )
+                )
+                nonObjectValues
+
+        it "decodes initialize params whose extensions member is not an object" $
+            mapM_
+                ( \bad -> do
+                    let init_params =
+                            object
+                                [ "protocolVersion" .= ("2026-07-28" :: String)
+                                , "capabilities"
+                                    .= object ["elicitation" .= object [], "extensions" .= bad]
+                                , "clientInfo" .= implementationJSON
+                                ]
+                        elicit = Just ElicitationCapability
+                        expected = ClientCapabilities Nothing Nothing elicit Nothing Nothing
+                    case fromJSON init_params :: A.Result InitializeParams of
+                        A.Success (InitializeParams _ caps _) -> caps `shouldBe` expected
+                        A.Error err -> expectationFailure (show bad <> ": " <> err)
+                )
+                nonObjectValues
+
         it "encodes values the library builds exactly as before" $ do
             let cc = ClientCapabilities (Just (RootsCapability (Just True))) Nothing (Just ElicitationCapability) Nothing Nothing
             encode cc `shouldBe` "{\"roots\":{\"listChanged\":true},\"elicitation\":{}}"
@@ -633,6 +666,43 @@ capabilityRevisionsSpec = do
                     ( ServerCapabilities Nothing Nothing Nothing (Just (ToolsCapability (Just True))) Nothing Nothing $
                         Just (Map.singleton "io.modelcontextprotocol/tasks" (object []))
                     )
+
+        it "decodes an extensions member that is not an object as absent" $
+            mapM_
+                ( \bad -> do
+                    let caps = object ["tools" .= object [], "extensions" .= bad]
+                        tools_only = Just (ToolsCapability Nothing)
+                        expected =
+                            ServerCapabilities Nothing Nothing Nothing tools_only Nothing Nothing $
+                                Nothing
+                    fromJSON caps `shouldBe` A.Success expected
+                    let init_result =
+                            object
+                                [ "protocolVersion" .= ("2026-07-28" :: String)
+                                , "capabilities" .= caps
+                                , "serverInfo" .= implementationJSON
+                                ]
+                    case fromJSON init_result :: A.Result InitializeResult of
+                        A.Success (InitializeResult _ decoded _ _ _) -> decoded `shouldBe` expected
+                        A.Error err -> expectationFailure (show bad <> ": " <> err)
+                )
+                nonObjectValues
+
+-- | A minimal @Implementation@ object.
+implementationJSON :: Value
+implementationJSON = object ["name" .= ("c" :: String), "version" .= ("1" :: String)]
+
+-- | Values of every JSON type but object.
+nonObjectValues :: [Value]
+nonObjectValues =
+    [ toJSON ([] :: [Value])
+    , toJSON [object []]
+    , Bool True
+    , Bool False
+    , String "io.modelcontextprotocol/tasks"
+    , Number 1
+    , Null
+    ]
 
 -- | Client capabilities of a @2025-06-18@ client.
 clientCaps20250618 :: Value
