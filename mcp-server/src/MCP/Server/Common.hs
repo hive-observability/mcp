@@ -748,7 +748,7 @@ clientInputErrorInfo ci_mthd client_err@(JSONRPCErrorInfo _ client_msg _) =
 
 The id is read from the operating system's cryptographically secure random
 source (@getEntropy@ from the @entropy@ package) and is uniform on
-@[0, 'serverRequestIdBound')@, i.e. below @2^53@, so every JSON client
+@[0, 2^53)@, so every JSON client
 (JavaScript included) represents it exactly.  An id that is already a key of
 the given map of pending requests is drawn again.  The id is the capability
 that lets a client answer the request on the HTTP transports; see
