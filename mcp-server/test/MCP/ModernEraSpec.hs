@@ -1321,15 +1321,21 @@ listenSpec = describe "subscriptions/listen" $ do
             modifyMVar_ st $ \s -> pure s{mcp_listen_max_lifetime_ms = Just lifetime}
             resp <- core st (modernHeaders "subscriptions/listen" Nothing) listen_req
             case mcp_http_response_body resp of
-                MCPHTTPBodySSE (EventYield _ack (EventAwait next)) -> do
-                    -- Still waiting (for the next keep-alive, 15 s away)
-                    -- after 300 ms: neither closed nor ended.
-                    step <- timeout 300000 next
-                    case step of
+                MCPHTTPBodySSE (EventYield _ack rest) -> do
+                    -- Driven for 300 ms, the stream is still waiting (for
+                    -- the next keep-alive, 15 s away): neither the closing
+                    -- message nor the end has come.
+                    ended <- timeout 300000 (untilMessageOrEnd rest)
+                    case ended of
                         Nothing -> pure ()
-                        Just _ -> expectationFailure "the stream did not stay open"
+                        Just () -> expectationFailure "the stream did not stay open"
                 _ -> expectationFailure "expected the acknowledgement followed by a wait"
   where
+    -- Wait through keep-alives until the stream yields a message or ends.
+    untilMessageOrEnd = \case
+        EventAwait next -> next >>= untilMessageOrEnd
+        EventKeepAlive rest -> untilMessageOrEnd rest
+        _ -> pure ()
     -- Run a stream to its end (at most n steps), collecting its messages.
     runStream n stream
         | n <= 0 = fail "the stream did not end"
