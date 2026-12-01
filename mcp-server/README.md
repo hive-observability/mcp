@@ -182,6 +182,17 @@ e.g. a declined sampling request): the original request ends with `-32603`,
 the client's message, and the client's error object as `data`. The `403`,
 `405` and `415` outcomes are decided before the request body is read.
 
+A server-to-client request (`ProcessClientInput`) is sent on the response
+stream with an id drawn at random from the operating system's
+cryptographically secure source, uniform over the non-negative integers below
+`2^53`, and the client answers it by `POST`ing a response or error with that
+id (`202`). The id is the only thing that binds the answer to the waiting
+request: the server does not check which user or connection answers, so on
+the authenticated transport one user cannot guess another's pending id, but
+anyone who learns it (from the stream itself, or a proxy or log that records
+it) can answer or cancel that request while it waits. An answer whose id
+matches no waiting request gets `400` and disturbs nothing.
+
 The HTTP transports have no sessions, so they do not gate requests on
 `initialize`: every request is processed whether or not a client has sent
 `initialize`, and a server restart does not turn clients away. The stdio

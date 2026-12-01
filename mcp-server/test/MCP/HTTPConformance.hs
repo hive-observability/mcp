@@ -21,7 +21,7 @@ module MCP.HTTPConformance (httpConformanceSpec) where
 
 import Control.Concurrent (forkIO, killThread, threadDelay)
 import Control.Concurrent.MVar
-import Control.Monad (forM_)
+import Control.Monad (forM, forM_)
 import Control.Monad.Except (throwError)
 import Data.Aeson (Value, encode, object, toJSON, (.=))
 import Data.Aeson qualified as Aeson
@@ -404,6 +404,69 @@ transportSpec t = describe (transport_name t) $ around (withTransport t) $ do
                         Aeson.Error e -> expectationFailure e
                     other -> expectationFailure ("expected two SSE events, got " <> show other)
                 IM.null . mcp_pending_responses <$> readMVar st `shouldReturn` True
+
+        it "draws random ids below 2^53 for consecutive server-to-client requests" $
+            \(app, auth, st) -> do
+                ids <- forM [21, 22, 23] $ \n -> do
+                    result_var <- newEmptyMVar
+                    _ <- forkIO $
+                        postJSON app auth (toJSON $ createCallToolRequest n "ask-client-tool" [])
+                            >>= putMVar result_var
+                    pending_id <- awaitPending st
+                    let answer =
+                            JSONRPCResponse
+                                rPC_VERSION
+                                (toRequestId pending_id)
+                                (toJSON ("Ada" :: Text))
+                    ack <- postJSON app auth (toJSON answer)
+                    statusOf ack `shouldBe` 202
+                    resp <- takeMVar result_var
+                    -- The id the client saw on the stream is the pending id.
+                    case map Aeson.fromJSON (sseMessages resp) of
+                        (Aeson.Success (JSONRPCRequest _ rid _ _) : _) ->
+                            rid `shouldBe` toRequestId pending_id
+                        _ -> expectationFailure "expected a server request on the stream"
+                    awaitNoPending st
+                    pure (toInteger pending_id)
+                forM_ ids $ \i -> i `shouldSatisfy` (\x -> x >= 0 && x < 2 ^ (53 :: Int))
+                -- Not a counter: no id follows its predecessor, and they are
+                -- not all small (each is below 2^32 with probability 2^-21).
+                zipWith (-) (drop 1 ids) ids `shouldSatisfy` all (`notElem` [0, 1])
+                ids `shouldSatisfy` any (>= 2 ^ (32 :: Int))
+
+        it "answers a response or error with a wrong id with 400 and keeps the request waiting" $
+            \(app, auth, st) -> do
+                result_var <- newEmptyMVar
+                _ <- forkIO $
+                    postJSON app auth (toJSON $ createCallToolRequest 13 "ask-client-tool" [])
+                        >>= putMVar result_var
+                pending_id <- awaitPending st
+                let wrong_ids = filter (/= pending_id) [0, pending_id - 1, pending_id + 1]
+                    client_err = JSONRPCErrorInfo (-1) "User declined" Nothing
+                    eve = "Eve" :: Text
+                forM_ wrong_ids $ \wrong_id -> do
+                    let wrong_answers =
+                            [ toJSON $
+                                JSONRPCResponse rPC_VERSION (toRequestId wrong_id) (toJSON eve)
+                            , toJSON $ JSONRPCError rPC_VERSION (toRequestId wrong_id) client_err
+                            ]
+                    forM_ wrong_answers $ \wrong -> do
+                        bad <- postJSON app auth wrong
+                        statusOf bad `shouldBe` 400
+                        errorCode <$> bodyError bad `shouldReturn` iNVALID_REQUEST
+                -- The waiting request is undisturbed: still pending, still open.
+                IM.keys . mcp_pending_responses <$> readMVar st `shouldReturn` [pending_id]
+                tryReadMVar result_var >>= \r -> fmap statusOf r `shouldBe` Nothing
+                let ada = "Ada" :: Text
+                    answer = JSONRPCResponse rPC_VERSION (toRequestId pending_id) (toJSON ada)
+                ack <- postJSON app auth (toJSON answer)
+                statusOf ack `shouldBe` 202
+                resp <- takeMVar result_var
+                case map Aeson.fromJSON (sseMessages resp) of
+                    [_, Aeson.Success (JSONRPCResponse _ rid res)] -> do
+                        rid `shouldBe` toRequestId (13 :: Int)
+                        Aeson.fromJSON res `shouldBe` Aeson.Success (toolTextResult ["Ada"])
+                    _ -> expectationFailure "expected the server request and a response"
 
         it "removes the pending entry when the waiting request is abandoned" $ \(app, auth, st) -> do
             tid <- forkIO $ do

@@ -389,7 +389,9 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
 
     -- Hand a client's answer to the pending server-to-client request with the
     -- same id, removing the entry in the same step.  An answer that no request
-    -- waits for is rejected.
+    -- waits for is rejected and touches no entry.  The random id is the only
+    -- binding between the answer and the waiting request; who sends the
+    -- answer is not checked (see 'ProcessClientInput').
     deliverAnswer :: RequestId -> Either JSONRPCErrorInfo Aeson.Value -> IO MCPHTTPResponse
     deliverAnswer (RequestId answer_id) answer =
         case Aeson.fromJSON answer_id of
@@ -486,14 +488,13 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
         ProcessClientInput ci_mthd ci_params ci_cont ->
             return $ EventScoped $ do
                 mvar <- newEmptyMVar
+                -- A random id (see 'newServerRequestId'), drawn under the
+                -- state lock so it is unique among the pending entries.
                 r_id <- modifyMVar state_var $ \cur_st -> do
-                    let pr_id = mcp_pending_responses_next cur_st
                     let pending = mcp_pending_responses cur_st
+                    pr_id <- newServerRequestId pending
                     return
-                        ( cur_st
-                            { mcp_pending_responses = IM.insert pr_id mvar pending
-                            , mcp_pending_responses_next = pr_id + 1
-                            }
+                        ( cur_st{mcp_pending_responses = IM.insert pr_id mvar pending}
                         , pr_id
                         )
                 -- The release takes the state lock, which another request may
