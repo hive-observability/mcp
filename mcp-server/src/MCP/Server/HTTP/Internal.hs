@@ -768,26 +768,34 @@ acknowledgement: a keep-alive comment every 15 seconds until the client
 closes the connection or, when a maximum lifetime (milliseconds) is given,
 until it has passed; then the closing message (the response to the listen
 request) and the end of the stream.
+
+The deadline is computed in 'Integer' nanoseconds, so a lifetime of any
+size (up to @Just maxBound@) cannot overflow and wrap around to a deadline
+in the past; a lifetime too long to pass on the monotonic clock simply never
+ends the stream.
 -}
 listenRest :: Maybe Int -> JSONRPCMessage -> MCPEventStream
 listenRest Nothing _ = forever_
   where
     forever_ = EventAwait (threadDelay keepAliveMicros >> return (EventKeepAlive forever_))
 listenRest (Just lifetime_ms) closing = EventAwait $ do
-    start <- getMonotonicTimeNSec
-    let deadline = start + fromIntegral (max 0 lifetime_ms) * 1000000
+    start <- nowNSec
+    let deadline = start + toInteger (max 0 lifetime_ms) * 1000000
         go = EventAwait $ do
-            now <- getMonotonicTimeNSec
+            now <- nowNSec
             if now >= deadline
                 then return (EventYield closing EventStop)
                 else do
-                    threadDelay (min keepAliveMicros (fromIntegral ((deadline - now) `div` 1000)))
-                    later <- getMonotonicTimeNSec
+                    let left_us = (deadline - now) `div` 1000
+                    threadDelay (fromInteger (min (toInteger keepAliveMicros) left_us))
+                    later <- nowNSec
                     return $
                         if later >= deadline
                             then EventYield closing EventStop
                             else EventKeepAlive go
     return go
+  where
+    nowNSec = toInteger <$> getMonotonicTimeNSec
 
 keepAliveMicros :: Int
 keepAliveMicros = 15000000

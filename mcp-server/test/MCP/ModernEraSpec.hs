@@ -64,6 +64,7 @@ import Network.Wai (Application)
 import Network.Wai.Test (SResponse (..))
 import Servant.Auth.Server qualified as AuthServer
 import System.IO (Handle)
+import System.Timeout (timeout)
 import Test.Hspec
 
 modernEraSpec :: Spec
@@ -1310,6 +1311,24 @@ listenSpec = describe "subscriptions/listen" $ do
                                     ]
                                ]
             _ -> expectationFailure "expected an SSE stream"
+    -- The deadline used to be start + lifetime * 10^6 in Word64
+    -- nanoseconds: Just maxBound, or anything from 18446744073710 ms (where
+    -- the product passes 2^64) on, wrapped around to a deadline just after
+    -- the start, and the stream closed right after its acknowledgement.
+    forM_ [maxBound, 18446744073710, 18446744073711] $ \lifetime ->
+        it ("keeps the subscription open with a lifetime of " <> show lifetime <> " ms") $ do
+            (st, _) <- newModernState
+            modifyMVar_ st $ \s -> pure s{mcp_listen_max_lifetime_ms = Just lifetime}
+            resp <- core st (modernHeaders "subscriptions/listen" Nothing) listen_req
+            case mcp_http_response_body resp of
+                MCPHTTPBodySSE (EventYield _ack (EventAwait next)) -> do
+                    -- Still waiting (for the next keep-alive, 15 s away)
+                    -- after 300 ms: neither closed nor ended.
+                    step <- timeout 300000 next
+                    case step of
+                        Nothing -> pure ()
+                        Just _ -> expectationFailure "the stream did not stay open"
+                _ -> expectationFailure "expected the acknowledgement followed by a wait"
   where
     -- Run a stream to its end (at most n steps), collecting its messages.
     runStream n stream

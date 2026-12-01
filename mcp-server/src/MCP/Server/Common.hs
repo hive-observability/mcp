@@ -1221,6 +1221,8 @@ data MCPServerState = MCPServerState
     -- one connection and one thread; the library sends no change
     -- notifications on it yet, only keep-alive comments every 15 seconds.
     -- The stdio transport sends the acknowledgement only and ignores this.
+    -- Any value is safe, up to @Just maxBound@ (in effect no limit); a
+    -- negative one closes the stream right after the acknowledgement.
     }
 
 {- | Normalize @_meta@ fields in JSON-RPC responses.
