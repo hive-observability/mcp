@@ -59,8 +59,10 @@ import Servant.Types.SourceT
 Accepts JSON-RPC requests with authentication via servant-auth.
 The auth scheme is determined by the 'MCPAuth' type family, which the
 application must instantiate (e.g. @type instance MCPAuth = '[JWT]@).
-Serve it with @serveWithContext@ and a context holding the settings the
-chosen schemes need (for JWT: @CookieSettings@ and @JWTSettings@).
+Serve it with @serveWithContext@ and a context that always holds
+@CookieSettings@ and @JWTSettings@ (servant-auth-server's @Auth@ combinator
+requires both, and a @ToJWT@ instance for the user type, whatever the
+scheme), plus whatever else the chosen schemes' @AuthArgs@ name.
 All MCP methods are multiplexed through this single endpoint.
 -}
 type MCPAPI =
