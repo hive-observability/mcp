@@ -73,8 +73,10 @@ import Servant.Auth.Server qualified as AuthServer
 Authentication via servant-auth, with the scheme determined by the 'MCPAuth'
 type family, which the application must instantiate (e.g.
 @type instance MCPAuth = '[JWT]@).  Serve it with @serveWithContext@ and a
-context holding the settings the chosen schemes need (for JWT:
-@CookieSettings@ and @JWTSettings@).
+context that always holds @CookieSettings@ and @JWTSettings@
+(servant-auth-server's @Auth@ combinator requires both, and a @ToJWT@
+instance for the user type, whatever the scheme), plus whatever else the
+chosen schemes' @AuthArgs@ name.
 
 The endpoint is 'Raw': every request to @\/mcp@, whatever its method, is
 handled by 'mcpAPI'.  A path below @\/mcp@ is answered with @404@ first;

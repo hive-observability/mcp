@@ -100,10 +100,20 @@ provide exactly one `type instance MCPAuth = ...`; without it the call to
 `serveWithContext` fails to compile with
 `No instance for 'AreAuths MCPAuth ...'`.
 
+Whatever `MCPAuth` lists, `servant-auth-server`'s `Auth` combinator itself
+needs three things on every route: the Servant context must hold a
+`CookieSettings` **and** a `JWTSettings`, and the user type (`MyUser` here)
+must have a `ToJWT` instance. The combinator uses them to attach a session
+cookie (the user encoded with `encodeJWT` and signed with the `JWTSettings`
+key) to authenticated responses, even when no scheme reads cookies or JWTs.
+Leaving either setting out fails with
+`No instance for 'HasContextEntry ... JWTSettings'` (or `... CookieSettings`),
+leaving out the instance with `No instance for 'ToJWT MyUser'`.
+
 For JWT bearer tokens (what the library hard-coded before `MCPAuth` existed),
-use `'[JWT]` as above. `MyUser` then needs `ToJWT` / `FromJWT` instances
-(their defaults go through `ToJSON` / `FromJSON`), and the Servant context
-carries the cookie and JWT settings:
+use `'[JWT]` as above. Besides `ToJWT`, `MyUser` then needs `FromJWT` (the
+defaults of both go through `ToJSON` / `FromJSON`), and the `JWTSettings` key
+is the one that verifies the tokens:
 
 ```haskell
 import qualified Network.Wai.Handler.Warp as Warp
@@ -124,9 +134,33 @@ main = do
 ```
 
 Any other scheme with a `servant-auth-server` `IsAuth` instance (for example
-an opaque-token lookup) can be listed instead, with its settings in the
-context. The stdio transport and `simpleHttpApp` do not use `MCPAuth` and
-need no instance.
+an opaque-token lookup) can be listed instead. Such a scheme **adds** the
+entries named by its `AuthArgs` to the context; it does not replace the two
+settings above, and `MyUser` still needs a `ToJWT` instance. When no JWT
+scheme is used, that instance can be a dummy that puts nothing into the
+session cookie, and the `JWTSettings` can be built from a freshly generated
+key:
+
+```haskell
+import qualified Crypto.JWT as Jose  -- from the jose package
+
+instance AuthServer.ToJWT MyUser where
+  encodeJWT _ = Jose.emptyClaimsSet
+
+type instance MCPAuth = '[MyTokenAuth]  -- instead of '[JWT]
+
+-- with an 'IsAuth MyTokenAuth MyUser' instance whose AuthArgs is '[TokenStore]
+main = do
+  ...
+  key <- AuthServer.generateKey
+  let ctx = myTokenStore
+              :. AuthServer.defaultCookieSettings
+              :. AuthServer.defaultJWTSettings key
+              :. EmptyContext
+```
+
+The stdio transport and `simpleHttpApp` do not use `MCPAuth` and need no
+instance.
 
 ## Protocol revisions
 
@@ -309,6 +343,17 @@ JSON-RPC error in answer to a server-to-client request (`ProcessClientInput`,
 e.g. a declined sampling request): the original request ends with `-32603`,
 the client's message, and the client's error object as `data`. The `403`,
 `405` and `415` outcomes are decided before the request body is read.
+
+A server-to-client request (`ProcessClientInput`) is sent on the response
+stream with an id drawn at random from the operating system's
+cryptographically secure source, uniform over the non-negative integers below
+`2^53`, and the client answers it by `POST`ing a response or error with that
+id (`202`). The id is the only thing that binds the answer to the waiting
+request: the server does not check which user or connection answers, so on
+the authenticated transport one user cannot guess another's pending id, but
+anyone who learns it (from the stream itself, or a proxy or log that records
+it) can answer or cancel that request while it waits. An answer whose id
+matches no waiting request gets `400` and disturbs nothing.
 
 The HTTP transports have no sessions, so they do not gate requests on
 `initialize`: every request is processed whether or not a client has sent

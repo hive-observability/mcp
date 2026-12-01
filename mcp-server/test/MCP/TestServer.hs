@@ -496,7 +496,6 @@ createTestServerState = do
             , mcp_request_context = Nothing
             , mcp_log_level = Just Info -- Set to Debug if you want to see json requests
             , mcp_pending_responses = mempty
-            , mcp_pending_responses_next = 1
             , mcp_server_capabilities = server_caps
             , mcp_implementation = impl
             , mcp_instructions = Nothing

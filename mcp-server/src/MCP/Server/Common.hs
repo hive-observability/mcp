@@ -81,6 +81,7 @@ module MCP.Server.Common (
     -- * Core processing (transport-agnostic)
     processMethod,
     clientInputErrorInfo,
+    newServerRequestId,
     recurReplaceMeta,
     legacyResultValue,
     isValidRequestId,
@@ -99,6 +100,7 @@ import Data.Aeson (Value, fromJSON, object, toJSON)
 import Data.Aeson qualified as Aeson
 import Data.Aeson.Key qualified as Key
 import Data.Aeson.KeyMap qualified as KM
+import Data.Bits (shiftL, (.&.), (.|.))
 import Data.ByteString qualified as BS
 import Data.ByteString.Base64 qualified as Base64
 import Data.ByteString.Char8 qualified as BSC
@@ -112,10 +114,12 @@ import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Word (Word64)
 import MCP.Protocol
 import MCP.Types
 import Data.Text.Encoding (decodeUtf8', decodeUtf8Lenient, encodeUtf8)
 import Network.HTTP.Types (HeaderName, RequestHeaders)
+import System.Entropy (getEntropy)
 
 {- | Result of processing an MCP request.
 
@@ -148,6 +152,18 @@ data ProcessResult a where
     arrives; there is no wait timeout.
     * __Stdio__: the request is written to stdout and the response is read
     synchronously from stdin (blocks until the client responds).
+
+    The id of the server-to-client request is drawn at random
+    ('newServerRequestId'): a non-negative integer below @2^53@ from the
+    operating system's cryptographically secure source, not a counter.  On
+    the HTTP transports the id is the only thing that ties an answer to the
+    waiting request: whoever @POST@s a response or error with that id
+    answers it.  There is no check that the answer comes from the user (or
+    the connection) the request was sent to; an authenticated user cannot
+    guess another user's pending id, but anyone who learns it (from the SSE
+    stream, a proxy or log that records it) can answer or cancel that
+    request until the answer arrives.  An answer whose id matches no pending
+    request gets @400@ and leaves every waiting request alone.
 
     This holds for requests of the 'LegacyEra' only.  Revision @2026-07-28@
     ('ModernEra') has no server-to-client requests; its replacement, multi
@@ -476,7 +492,6 @@ initMCPServerState init_state handler_init handler_finalize server_caps impl ins
         , mcp_request_context = Nothing
         , mcp_log_level = Just Warning
         , mcp_pending_responses = IM.empty
-        , mcp_pending_responses_next = 0
         , mcp_server_capabilities = server_caps
         , mcp_implementation = impl
         , mcp_instructions = instructions
@@ -1097,8 +1112,18 @@ import Servant.Auth.Server (JWT)
 type instance MCPAuth = '[JWT]
 @
 
-Any scheme with a @servant-auth-server@ @IsAuth@ instance can be listed
-instead, e.g. a custom opaque-token scheme.  The stdio transport and
+Whatever this instance lists, @servant-auth-server@'s @Auth@ combinator
+always requires a @CookieSettings@ and a @JWTSettings@ in the Servant context
+and a @ToJWT@ instance for 'MCPHandlerUser': it uses them to attach a signed
+session cookie to authenticated responses.  For @'[JWT]@ the user type also
+needs @FromJWT@.
+
+Any other scheme with a @servant-auth-server@ @IsAuth@ instance can be listed
+instead, e.g. a custom opaque-token scheme.  It adds the entries of its
+@AuthArgs@ to the context; the two settings and the @ToJWT@ instance are
+still required.  Without a JWT scheme the instance can be a dummy such as
+@encodeJWT _ = emptyClaimsSet@ (@Crypto.JWT@ from @jose@), and the @JWTSettings@ can
+use a freshly generated key.  The stdio transport and
 'MCP.Server.HTTP.simpleHttpApp' do not use this type family and need no
 instance.
 -}
@@ -1140,8 +1165,6 @@ data MCPServerState = MCPServerState
     -- ^ Server-to-client requests (see 'ProcessClientInput') waiting for the
     -- client's answer on the HTTP transports, by request id: 'Right' with the
     -- client's result, or 'Left' with the error the client answered with
-    , mcp_pending_responses_next :: Int
-    -- ^ Next pending response ID
     , mcp_server_capabilities :: ServerCapabilities
     -- ^ Server's declared capabilities
     , mcp_implementation :: Implementation
@@ -1391,6 +1414,31 @@ requireClientCapabilities required action = do
                 code
                 "Missing required client capability"
                 (object ["requiredCapabilities" Aeson..= caps])
+
+{- | Draw the id of a new server-to-client request ('ProcessClientInput').
+
+The id is read from the operating system's cryptographically secure random
+source (@getEntropy@ from the @entropy@ package) and is uniform on
+@[0, 'serverRequestIdBound')@, i.e. below @2^53@, so every JSON client
+(JavaScript included) represents it exactly.  An id that is already a key of
+the given map of pending requests is drawn again.  The id is the capability
+that lets a client answer the request on the HTTP transports; see
+'ProcessClientInput'.
+-}
+newServerRequestId :: IntMap a -> IO Int
+newServerRequestId pending = do
+    bytes <- getEntropy 8
+    let word = BS.foldl' (\acc b -> acc `shiftL` 8 .|. fromIntegral b) (0 :: Word64) bytes
+        -- Ints are 64 bits wide on every platform GHC supports for this
+        -- library, so the masked value fits.
+        r_id = fromIntegral (word .&. (fromIntegral serverRequestIdBound - 1))
+    if IM.member r_id pending
+        then newServerRequestId pending
+        else return r_id
+
+-- | Exclusive upper bound of the ids 'newServerRequestId' draws: @2^53@.
+serverRequestIdBound :: Integer
+serverRequestIdBound = 2 ^ (53 :: Int)
 
 -- | Check if a RequestId is valid according to JSON-RPC 2.0 spec.
 isValidRequestId :: RequestId -> Bool

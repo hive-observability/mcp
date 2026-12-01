@@ -265,10 +265,8 @@ serveStdio h_in h_out initial_state = do
         IO (Either JSONRPCErrorInfo (ProcessResult Aeson.Value, Maybe Aeson.Value))
     resolveClientInput ctx state_ref = \case
         (ProcessClientInput ci_mthd ci_params ci_cont, _) -> do
-            -- Assign a request ID
-            st <- readIORef state_ref
-            let r_id = mcp_pending_responses_next st
-            writeIORef state_ref st{mcp_pending_responses_next = r_id + 1}
+            -- Draw a request ID (see 'newServerRequestId')
+            r_id <- newServerRequestId . mcp_pending_responses =<< readIORef state_ref
 
             -- Write the server-to-client request
             writeMsg $
