@@ -23,8 +23,12 @@
   `Auth MCPAuth MCPHandlerUser`, where `MCPAuth :: [Type]` is a new open type
   family exported from `MCP.Server.Common` (and `MCP.Server`). The library
   provides no instance, so any scheme with a `servant-auth-server` `IsAuth`
-  instance can be plugged in (for example an opaque-token lookup). The
-  READMEs, haddocks and package description document the new requirement.
+  instance can be plugged in (for example an opaque-token lookup). Whatever
+  the scheme, `servant-auth-server`'s `Auth` combinator still requires a
+  `CookieSettings` and a `JWTSettings` in the Servant context and a `ToJWT`
+  instance for `MCPHandlerUser` (a dummy one when no JWT scheme is used); a
+  custom scheme adds the context entries its `AuthArgs` name. The READMEs,
+  haddocks and package description document the new requirement.
 - **Breaking**: both HTTP transports are now a Servant `Raw` endpoint at
   `/mcp` that hands every request to one core,
   `MCP.Server.HTTP.Internal.handleMCPHTTPRequest`. The core receives the
@@ -154,6 +158,11 @@
   cope with uninitialised state (stdio still enforces the gate).
 - Code that reads `mcp_pending_responses` or fills its `MVar`s must use
   `Right result` for a result and `Left errorInfo` for a client error.
+- Applications that switch to a custom scheme keep `CookieSettings` and
+  `JWTSettings` in the context and keep a `ToJWT` instance for the user
+  type; it can be `encodeJWT _ = emptyClaimsSet`. Dropping either setting
+  fails with `No instance for 'HasContextEntry ... JWTSettings'` (or
+  `... CookieSettings`), dropping the instance with `No instance for 'ToJWT ...'`.
 
 ## 0.3.2.0
 
