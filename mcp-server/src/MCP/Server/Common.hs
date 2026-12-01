@@ -353,7 +353,10 @@ withToolHandlers ths ph =
     -- The list is never paginated, so no cursor is ever issued: any cursor
     -- a client sends is invalid.
     list_handler ListToolsParams{cursor = Just _} =
-        return $ ProcessRPCError iNVALID_PARAMS "Invalid cursor: this server does not paginate tools/list"
+        return $
+            ProcessRPCError
+                iNVALID_PARAMS
+                "Invalid cursor: this server does not paginate tools/list"
     list_handler _ =
         return $
             ProcessSuccess $
@@ -385,12 +388,15 @@ withToolHandlers ths ph =
                 case ctx of
                     -- Parameters marked with x-mcp-header (2026-07-28, HTTP)
                     Just RequestContext{request_era = ModernEra, request_http_headers = Just hdrs}
-                        | Just why <- paramHeaderMismatch (sanitizeHeaderAnnotations (tool_input th)) args hdrs ->
+                        | schema <- sanitizeHeaderAnnotations (tool_input th)
+                        , Just why <- paramHeaderMismatch schema args hdrs ->
                             return $ ProcessRPCError hEADER_MISMATCH ("Header mismatch: " <> why)
                     _ -> checked th args
 
     checked :: ToolHandler -> Maybe (Map Text Value) -> MCPServerT (ProcessResult CallToolResult)
-    checked ToolHandler{tool_input = InputSchema{required = required}, tool_handler = handler} args =
+    checked
+        ToolHandler{tool_input = InputSchema{required = required}, tool_handler = handler}
+        args =
         -- Handle missing arguments
         case (args, required) of
             (_, Nothing) -> handler args
@@ -807,11 +813,13 @@ requestHeaderValue encoded name hdrs =
             case vals of
                 (v : rest)
                     | all (== v) rest -> Right (Just v)
-                    | otherwise -> Left (name_text <> " header occurs more than once with different values")
+                    | otherwise ->
+                        Left (name_text <> " header occurs more than once with different values")
                 [] -> Right Nothing
   where
     name_text = decodeUtf8Lenient (CI.original name)
-    decodeOne raw = either (\why -> Left (name_text <> " header " <> why)) Right (decodeHeaderValue encoded raw)
+    decodeOne raw =
+        either (\why -> Left (name_text <> " header " <> why)) Right (decodeHeaderValue encoded raw)
 
 {- | The value of a request header as text, after removing surrounding
 spaces and tabs.  It must consist of visible ASCII characters, spaces and
@@ -889,7 +897,10 @@ paramHeaderMismatch schema args hdrs =
                 (Right (Just hv), Just bv)
                     | matches hv bv -> Nothing
                     | otherwise ->
-                        Just (header_name <> " header value '" <> quoteClientValue hv <> "' does not match the argument")
+                        Just
+                            ( header_name <> " header value '" <> quoteClientValue hv
+                                <> "' does not match the argument"
+                            )
 
     matches hv = \case
         Aeson.String t -> hv == t
@@ -938,7 +949,8 @@ headerAnnotations InputSchema{properties = props} =
     fromProperty path (Aeson.Object o) =
         [ (h, path, typeOf o) | Just h <- [KM.lookup "x-mcp-header" o]]
             ++ case KM.lookup "properties" o of
-                Just (Aeson.Object sub) -> concat [fromProperty (path ++ [Key.toText k]) v | (k, v) <- KM.toList sub]
+                Just (Aeson.Object sub) ->
+                    concat [fromProperty (path ++ [Key.toText k]) v | (k, v) <- KM.toList sub]
                 _ -> []
     fromProperty _ _ = []
 
@@ -951,9 +963,14 @@ headerAnnotations InputSchema{properties = props} =
     inSubschemas path (Aeson.Object o) =
         concat
             [ case KM.lookup "properties" o of
-                Just (Aeson.Object sub) -> concat [inSubschemas (path ++ [Key.toText k]) v | (k, v) <- KM.toList sub]
+                Just (Aeson.Object sub) ->
+                    concat [inSubschemas (path ++ [Key.toText k]) v | (k, v) <- KM.toList sub]
                 _ -> []
-            , concat [anywhere (path ++ [Key.toText k]) v | (k, v) <- KM.toList o, Key.toText k `elem` subschemaKeys]
+            , concat
+                [ anywhere (path ++ [Key.toText k]) v
+                | (k, v) <- KM.toList o
+                , Key.toText k `elem` subschemaKeys
+                ]
             ]
     inSubschemas _ _ = []
 
@@ -961,7 +978,11 @@ headerAnnotations InputSchema{properties = props} =
     anywhere path = \case
         Aeson.Object o ->
             [path | KM.member "x-mcp-header" o]
-                ++ concat [anywhere (path ++ [Key.toText k]) v | (k, v) <- KM.toList o, Key.toText k /= "x-mcp-header"]
+                ++ concat
+                    [ anywhere (path ++ [Key.toText k]) v
+                    | (k, v) <- KM.toList o
+                    , Key.toText k /= "x-mcp-header"
+                    ]
         Aeson.Array a -> concat [anywhere path v | v <- foldr (:) [] a]
         _ -> []
 
@@ -973,17 +994,24 @@ headerAnnotations InputSchema{properties = props} =
     folded h = T.toLower h
     -- Only annotations that pass the other checks can collide: an
     -- annotation that is invalid anyway does not invalidate a valid one.
-    duplicated h = length [() | a@(h', _, _) <- named, basicProblem a == Nothing, folded h' == folded h] > 1
+    duplicated h =
+        length [() | a@(h', _, _) <- named, basicProblem a == Nothing, folded h' == folded h] > 1
 
     problemOf a@(h, path, _)
         | Just p <- basicProblem a = Just p
         | duplicated h =
-            Just ("x-mcp-header '" <> h <> "' of " <> showPath path <> " differs from another annotation only in case")
+            Just
+                ( "x-mcp-header '" <> h <> "' of " <> showPath path
+                    <> " differs from another annotation only in case"
+                )
         | otherwise = Nothing
 
     basicProblem (h, path, ty)
         | T.null h || not (T.all tchar h) =
-            Just ("x-mcp-header '" <> quoteClientValue h <> "' of " <> showPath path <> " is not an HTTP field-name token")
+            Just
+                ( "x-mcp-header '" <> quoteClientValue h <> "' of " <> showPath path
+                    <> " is not an HTTP field-name token"
+                )
         | ty `notElem` map Just ["integer", "string", "boolean"] =
             Just
                 ( "x-mcp-header '" <> h <> "' of " <> showPath path <> " is on a parameter of type "
@@ -997,7 +1025,8 @@ headerAnnotations InputSchema{properties = props} =
     problems =
         [p | Just p <- map problemOf named]
             ++ [showPath path <> " has an x-mcp-header that is not a string" | path <- notString]
-            ++ [ "x-mcp-header at " <> showPath path <> " is not reachable from the root through properties alone"
+            ++ [ "x-mcp-header at " <> showPath path
+                    <> " is not reachable from the root through properties alone"
                | path <- unreachable
                ]
 
@@ -1074,12 +1103,15 @@ sanitizeHeaderAnnotations schema@InputSchema{properties = props}
          in Aeson.Object $
                 KM.mapWithKey
                     ( \k v -> case Key.toText k of
-                        "properties" | Aeson.Object sub <- v -> Aeson.Object (KM.mapWithKey (\k' v' -> property (path ++ [Key.toText k']) v') sub)
+                        "properties"
+                            | Aeson.Object sub <- v ->
+                                Aeson.Object (KM.mapWithKey (child path) sub)
                         kt | kt `elem` subschemaKeys -> stripAll v
                         _ -> v
                     )
                     without_invalid
     property _ v = v
+    child path k = property (path ++ [Key.toText k])
     -- Below subschema keywords no annotation is reachable: remove them all.
     stripAll = \case
         Aeson.Object o -> Aeson.Object (KM.map stripAll (KM.delete "x-mcp-header" o))
@@ -1377,7 +1409,8 @@ missingClientCapabilities required = do
         Just decl -> missingFrom required decl
   where
     missingFrom (Aeson.Object req) (Aeson.Object decl) =
-        let missing = KM.mapMaybeWithKey (\k v -> maybe (Just v) (missingFrom v) (KM.lookup k decl)) req
+        let missing =
+                KM.mapMaybeWithKey (\k v -> maybe (Just v) (missingFrom v) (KM.lookup k decl)) req
          in if KM.null missing then Nothing else Just (Aeson.Object missing)
     missingFrom (Aeson.Object req) _
         | KM.null req = Nothing

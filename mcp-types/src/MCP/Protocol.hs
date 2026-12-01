@@ -1201,7 +1201,8 @@ can be named in a request's @_meta@; the session-based ones are negotiated
 with @initialize@.
 -}
 sUPPORTED_PROTOCOL_VERSIONS :: [Text]
-sUPPORTED_PROTOCOL_VERSIONS = sUPPORTED_MODERN_PROTOCOL_VERSIONS <> sUPPORTED_LEGACY_PROTOCOL_VERSIONS
+sUPPORTED_PROTOCOL_VERSIONS =
+    sUPPORTED_MODERN_PROTOCOL_VERSIONS <> sUPPORTED_LEGACY_PROTOCOL_VERSIONS
 
 {- | JSON-RPC error code for requests received before the server has been
 initialized (-32002).  Revisions up to @2025-11-25@ also used it for a

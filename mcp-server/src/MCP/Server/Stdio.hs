@@ -190,7 +190,10 @@ serveStdio h_in h_out initial_state = do
                 Aeson.object
                     [ "jsonrpc" Aeson..= rPC_VERSION
                     , "error"
-                        Aeson..= JSONRPCErrorInfo iNVALID_REQUEST "Invalid request ID, must be a string or a number" Nothing
+                        Aeson..= JSONRPCErrorInfo
+                            iNVALID_REQUEST
+                            "Invalid request ID, must be a string or a number"
+                            Nothing
                     ]
         | otherwise = case requestMetaVersion params of
             Left err -> invalidMeta err
@@ -213,7 +216,8 @@ serveStdio h_in h_out initial_state = do
                             ModernListen _ -> writeMsg (subscriptionAcknowledgement req_id)
                         finalize state_ref
       where
-        invalidMeta err = writeError req_id $ JSONRPCErrorInfo iNVALID_PARAMS ("Invalid params: " <> err) Nothing
+        invalidMeta err =
+            writeError req_id $ JSONRPCErrorInfo iNVALID_PARAMS ("Invalid params: " <> err) Nothing
 
     writeError :: RequestId -> JSONRPCErrorInfo -> IO ()
     writeError req_id = writeMsg . ErrorMessage . JSONRPCError rPC_VERSION req_id
@@ -284,7 +288,7 @@ serveStdio h_in h_out initial_state = do
                             ( withClearedErrorData $
                                 withRequestContext ctx $
                                     runExceptT (ci_cont result) >>= \r ->
-                                        (,) r <$> takeErrorData (either ProcessServerError (\cont_res -> cont_res) r)
+                                        (,) r <$> takeErrorData (continuationResult r)
                             )
                             cur_st
                     writeIORef state_ref new_st
@@ -294,8 +298,16 @@ serveStdio h_in h_out initial_state = do
                 Right (ErrorMessage (JSONRPCError _ _ err_info)) ->
                     return $ Left $ clientInputErrorInfo ci_mthd err_info
                 _ ->
-                    return $ Right (ProcessServerError "Expected response to client input request", Nothing)
+                    return $
+                        Right
+                            ( ProcessServerError "Expected response to client input request"
+                            , Nothing
+                            )
         other -> return (Right other)
+
+    -- The result of a ProcessClientInput continuation, a 'Left' from it
+    -- taken as a server error.
+    continuationResult = either ProcessServerError (\cont_res -> cont_res)
 
     writeMsg :: JSONRPCMessage -> IO ()
     writeMsg = writeJSON . Aeson.toJSON

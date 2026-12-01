@@ -401,7 +401,10 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
                 return $ withoutReadableId pARSE_ERROR ("Parse error: " <> T.pack err)
             Right json_value -> case Aeson.fromJSON json_value of
                 Aeson.Error err ->
-                    return $ withoutReadableId iNVALID_REQUEST ("Invalid JSON-RPC message: " <> T.pack err)
+                    return $
+                        withoutReadableId
+                            iNVALID_REQUEST
+                            ("Invalid JSON-RPC message: " <> T.pack err)
                 Aeson.Success msg -> do
                     logDebug "[request] " (encode msg)
                     handleMessage msg
@@ -478,9 +481,9 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
     answerVersionError
         | modernVersionHeader =
             Just $
-                withoutReadableId
-                    iNVALID_REQUEST
-                    "Bad Request: protocol version 2026-07-28 has no server-to-client requests, so the server expects no responses"
+                withoutReadableId iNVALID_REQUEST $
+                    "Bad Request: protocol version 2026-07-28 has no server-to-client requests, "
+                        <> "so the server expects no responses"
         | otherwise = legacyVersionError Nothing
 
     handleMessage :: JSONRPCMessage -> IO MCPHTTPResponse
@@ -504,10 +507,13 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
         RequestMessage (JSONRPCRequest jsonrpc req_id method params)
             | jsonrpc /= rPC_VERSION ->
                 return $ case validId req_id of
-                    Just i -> badRequest iNVALID_REQUEST ("Invalid jsonrpc version, must be '" <> rPC_VERSION <> "'") (Just i)
-                    Nothing -> withoutReadableId iNVALID_REQUEST ("Invalid jsonrpc version, must be '" <> rPC_VERSION <> "'")
+                    Just i -> badRequest iNVALID_REQUEST invalidVersionMessage (Just i)
+                    Nothing -> withoutReadableId iNVALID_REQUEST invalidVersionMessage
             | not (isValidRequestId req_id) ->
-                return $ withoutReadableId iNVALID_REQUEST "Invalid request ID, must be string, number, or null"
+                return $
+                    withoutReadableId
+                        iNVALID_REQUEST
+                        "Invalid request ID, must be string, number, or null"
             | httpEra method params == ModernEra -> handleModernRequest req_id method params
             | Just err <- legacyVersionError (Just req_id) -> return err
             | not (accepts ("text" // "event-stream")) -> return (emptyResponse status406 [])
@@ -524,8 +530,9 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
         | isValidRequestId req_id = Just req_id
         | otherwise = Nothing
 
-    invalidVersion =
-        withoutReadableId iNVALID_REQUEST ("Invalid jsonrpc version, must be '" <> rPC_VERSION <> "'")
+    invalidVersion = withoutReadableId iNVALID_REQUEST invalidVersionMessage
+
+    invalidVersionMessage = "Invalid jsonrpc version, must be '" <> rPC_VERSION <> "'"
 
     -- Hand a client's answer to the pending server-to-client request with the
     -- same id, removing the entry in the same step.  An answer that no request
@@ -562,7 +569,10 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
             -- The id could not be used: a modern error then has no id.
             return $
                 jsonErrorWithoutId status400 $
-                    JSONRPCErrorInfo iNVALID_REQUEST "Invalid request ID, must be a string or a number" Nothing
+                    JSONRPCErrorInfo
+                        iNVALID_REQUEST
+                        "Invalid request ID, must be a string or a number"
+                        Nothing
         | otherwise = case requestMetaVersion params of
             Left err -> return $ invalidMeta err
             Right version
@@ -717,14 +727,19 @@ handleAllowedRequest state_var mb_user MCPHTTPRequest{..}
                                         (result, cont_data) <-
                                             runHandler legacy_context $
                                                 runExceptT (ci_cont ci_resp) >>= \r ->
-                                                    (,) r <$> takeErrorData (either ProcessServerError (\cont_res -> cont_res) r)
+                                                    (,) r <$> takeErrorData (continuationResult r)
                                         case result of
-                                            Left err -> resultStream req_id (ProcessServerError err) Nothing
+                                            Left err ->
+                                                resultStream req_id (ProcessServerError err) Nothing
                                             Right response -> resultStream req_id response cont_data
                 return (rest, release)
 
     legacy_context :: RequestContext
     legacy_context = httpRequestContext mcp_http_headers
+
+    -- The result of a ProcessClientInput continuation, a 'Left' from it
+    -- taken as a server error.
+    continuationResult = either ProcessServerError (\cont_res -> cont_res)
 
     -- -----------------------------------------------------------------------
     -- Shared
@@ -804,7 +819,8 @@ keepAliveMicros = 15000000
 modernErrorStatus :: JSONRPCErrorInfo -> Status
 modernErrorStatus (JSONRPCErrorInfo code _ _)
     | code == mETHOD_NOT_FOUND = status404
-    | code `elem` [hEADER_MISMATCH, mISSING_REQUIRED_CLIENT_CAPABILITY, uNSUPPORTED_PROTOCOL_VERSION] =
+    | code
+        `elem` [hEADER_MISMATCH, mISSING_REQUIRED_CLIENT_CAPABILITY, uNSUPPORTED_PROTOCOL_VERSION] =
         status400
     | otherwise = status200
 
@@ -862,19 +878,20 @@ modernHeaderMismatch hdrs version mthd params =
     mismatch msg = Just (JSONRPCErrorInfo hEADER_MISMATCH ("Header mismatch: " <> msg) Nothing)
 
     check :: Text -> Bool -> Text -> Maybe JSONRPCErrorInfo
-    check name encoded body_value = case requestHeaderValue encoded (fromString (T.unpack name)) hdrs of
-        Left why -> mismatch why
-        Right Nothing -> mismatch ("required header " <> name <> " is missing")
-        Right (Just hv)
-            | hv == body_value -> Nothing
-            | otherwise ->
-                mismatch $
-                    name
-                        <> " header value '"
-                        <> quoteClientValue hv
-                        <> "' does not match body value '"
-                        <> quoteClientValue body_value
-                        <> "'"
+    check name encoded body_value =
+        case requestHeaderValue encoded (fromString (T.unpack name)) hdrs of
+            Left why -> mismatch why
+            Right Nothing -> mismatch ("required header " <> name <> " is missing")
+            Right (Just hv)
+                | hv == body_value -> Nothing
+                | otherwise ->
+                    mismatch $
+                        name
+                            <> " header value '"
+                            <> quoteClientValue hv
+                            <> "' does not match body value '"
+                            <> quoteClientValue body_value
+                            <> "'"
 
 {- | The t'RequestContext' of a legacy-era request to an HTTP transport, from
 its headers: all of them in 'request_http_headers', and the value of the

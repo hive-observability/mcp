@@ -374,13 +374,11 @@ runModernRequest mthd params
         lifetime <- gets mcp_listen_max_lifetime_ms
         return $ case params of
             _ | not (hasSubscribableCapability caps) -> ModernReply (Left methodNotFound)
-            Aeson.Object o | Just (Aeson.Object f) <- KM.lookup "notifications" o -> case filterProblem f of
-                Nothing -> ModernListen lifetime
-                Just why -> ModernReply (Left (JSONRPCErrorInfo iNVALID_PARAMS ("Invalid params: " <> why) Nothing))
-            _ ->
-                ModernReply $
-                    Left $
-                        JSONRPCErrorInfo iNVALID_PARAMS "Invalid params: params.notifications must be an object" Nothing
+            Aeson.Object o
+                | Just (Aeson.Object f) <- KM.lookup "notifications" o -> case filterProblem f of
+                    Nothing -> ModernListen lifetime
+                    Just why -> invalidParams ("Invalid params: " <> why)
+            _ -> invalidParams "Invalid params: params.notifications must be an object"
     | otherwise = do
         res <- processMethod True mthd params
         err_data <- takeErrorData res
@@ -393,7 +391,9 @@ runModernRequest mthd params
                         Left $
                             JSONRPCErrorInfo
                                 iNTERNAL_ERROR
-                                "The handler's result is not a JSON object, which a 2026-07-28 result must be"
+                                ( "The handler's result is not a JSON object, "
+                                    <> "which a 2026-07-28 result must be"
+                                )
                                 Nothing
             ProcessRPCError code msg ->
                 return $ Left $ modernErrorInfo $ JSONRPCErrorInfo code msg err_data
@@ -404,6 +404,7 @@ runModernRequest mthd params
                 return (Left err)
   where
     methodNotFound = JSONRPCErrorInfo mETHOD_NOT_FOUND "Method not found" Nothing
+    invalidParams msg = ModernReply (Left (JSONRPCErrorInfo iNVALID_PARAMS msg Nothing))
     -- The schema's SubscriptionFilter: three optional booleans and an
     -- optional list of resource URIs; unknown members are ignored, and a
     -- member given as null counts as absent (some clients send "not
@@ -519,7 +520,8 @@ modernResultValue st mthd = \case
             with_meta = case KM.lookup "_meta" with_cache of
                 Nothing -> KM.insert "_meta" (object [info_key .= server_info]) with_cache
                 Just (Aeson.Object m) ->
-                    KM.insert "_meta" (Aeson.Object (KM.insertWith keepOld info_key server_info m)) with_cache
+                    let m' = KM.insertWith keepOld info_key server_info m
+                     in KM.insert "_meta" (Aeson.Object m') with_cache
                 Just _ -> with_cache
          in Aeson.Object with_meta
     other -> other
