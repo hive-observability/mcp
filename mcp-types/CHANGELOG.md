@@ -39,7 +39,8 @@
   field names needs `extensions = Nothing`; a missing field is only a
   warning (`-Wmissing-fields`, an error under `-Werror`), and the value then
   throws when it is encoded, because encoding reads every field (for a
-  server, every `initialize` result). Positional construction
+  server, every `initialize` and `server/discover` result). Positional
+  construction
   (`ServerCapabilities a b c d e f`) needs one more argument.
 - `ClientCapabilities` is documented and tested to decode the capabilities of
   clients of revisions `2025-06-18`, `2025-11-25` and `2026-07-28`, including

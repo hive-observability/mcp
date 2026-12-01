@@ -450,6 +450,14 @@ handlers = (withToolHandlers myTools defaultProcessHandlers)
   }
 ```
 
+Build the handlers from `defaultProcessHandlers` (or `withToolHandlers`) with
+record updates, as above. A record written out as `ProcessHandlers { ... }`
+that leaves `fallbackHandler` out still compiles, with only a
+`-Wmissing-fields` warning, and then fails on every request, because the
+library looks at `fallbackHandler` before routing anything. An
+`MCPServerState` not built with `initMCPServerState` can fail the same way
+(the changelog lists which fields are read when).
+
 It is also consulted for a built-in method whose own handler is not set,
 never for one whose handler is. Advertise what it serves with the
 `extensions` map of `ServerCapabilities`, e.g.

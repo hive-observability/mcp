@@ -289,24 +289,30 @@ catch-all handler, `extensions`), and the new revision. Requires
   is removed; it held the counter the ids of server-to-client requests came
   from, and has no use now that they are random (see Fixed). `mcp` now
   depends on `entropy`.
-- **Breaking, at run time only**: four records gained fields in this
-  release: `ProcessHandlers` (`fallbackHandler`), `MCPServerState`
-  (`mcp_origin_validator`, `mcp_request_context`) and `ServerCapabilities`
-  (`extensions`, from `mcp-types`). Code that builds one of them with record
-  syntax and leaves the new field out still compiles (GHC only warns, with
-  `-Wmissing-fields`); the field is then an error that is thrown when it is
-  read:
-  - `fallbackHandler`: `processMethod` reads it before it routes anything, so
-    **every** request fails, `initialize` and `ping` included (on stdio,
-    every request that passes the initialization gate).
-  - `mcp_origin_validator`: both HTTP transports read it first, so every
-    HTTP request fails; stdio does not read it.
-  - `extensions` of `ServerCapabilities`: read when the `initialize` result
-    is encoded, so every `initialize` fails, and a stdio client can never
-    initialize; other requests are unaffected.
-  - `mcp_request_context`: the transports set it before each handler and
-    put the previous value back afterwards without reading it, so nothing
-    fails unless the application reads the field outside a request.
+- **Breaking, at run time only**: records that gained fields in this
+  release still compile when code builds them with record syntax and
+  leaves a new field out (GHC only warns, with `-Wmissing-fields`); the
+  field is then an error that is thrown when it is read:
+  - `ProcessHandlers.fallbackHandler`: `processMethod` reads it before it
+    routes anything, so **every** request that reaches the handlers fails,
+    in both eras, `initialize` and `ping` included (on stdio, every request
+    that passes the initialization gate).
+  - `MCPServerState.mcp_origin_policy`: both HTTP transports read it first,
+    so every HTTP request fails; stdio does not read it.
+  - `MCPServerState.mcp_cache_policy`: read for `server/discover` and for
+    the results of the other cacheable modern requests (`tools/list`,
+    `prompts/list`, `resources/list`, `resources/templates/list`,
+    `resources/read`), which then fail.
+  - `MCPServerState.mcp_listen_max_lifetime_ms`: read when an HTTP
+    `subscriptions/listen` stream starts waiting, so every such stream
+    breaks right after its acknowledgement.
+  - `ServerCapabilities.extensions` (from `mcp-types`): read when the
+    capabilities are encoded, so every `initialize` and every
+    `server/discover` fails, and a stdio client can never initialize.
+  - `MCPServerState.mcp_request_context` and `mcp_error_data`: the
+    transports set them before each handler runs and never inspect the
+    value they found, so nothing fails unless the application reads them
+    outside a request.
 
   Build these values from `defaultProcessHandlers` (or `withToolHandlers`)
   and `initMCPServerState` with record updates, which give every new field
@@ -350,11 +356,14 @@ catch-all handler, `extensions`), and the new revision. Requires
   `mcp_origin_policy` (`OriginRejectAll`), `mcp_request_context`
   (`Nothing`), `mcp_cache_policy` (`const defaultCachePolicy`),
   `mcp_error_data` (`Nothing`) and `mcp_listen_max_lifetime_ms`
-  (`Just 1800000`); `mcp_pending_responses` has a new type (see below).
+  (`Just 1800000`); one removed field, `mcp_pending_responses_next`; and
+  `mcp_pending_responses` has a new type (see below).
   `initMCPServerState` keeps its arguments and sets the new fields to the
   values shown, and record updates keep compiling. Code that builds the
-  record with record syntax adds the five fields; positional construction
-  passes five more arguments.
+  record with record syntax adds the five fields and drops
+  `mcp_pending_responses_next` (a left-out new field still compiles and
+  fails at run time, see Changed); positional construction passes four
+  more arguments.
 - Browsers: if browser pages must reach the server, choose an `Origin`
   policy, e.g. pages on this machine or a known web application:
 
@@ -438,11 +447,8 @@ catch-all handler, `extensions`), and the new revision. Requires
   `fallbackHandler = Nothing`, or better, build the record as
   `defaultProcessHandlers { ... }` so that fields added later get their
   defaults too.
-- Code that builds `MCPServerState` with record syntax must drop
-  `mcp_pending_responses_next = ...`, and code that applies the constructor
-  positionally must pass one argument fewer; `initMCPServerState` is
-  unaffected. Clients must not assume that the ids of server-to-client
-  requests are small or sequential.
+- Clients must not assume that the ids of server-to-client requests are
+  small or sequential: they are random integers below `2^53`.
 
 ## 0.3.2.0
 
