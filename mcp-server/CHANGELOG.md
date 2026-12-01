@@ -58,7 +58,9 @@
   changes until an application sets it.
 - `ServerCapabilities` and `ClientCapabilities` (from `mcp-types`) have an
   `extensions` map for MCP extensions (revision `2026-07-28`), omitted from
-  the JSON when `Nothing`; see the `mcp-types` changelog.
+  the JSON when `Nothing`; an `extensions` member that is not an object
+  decodes as `Nothing`, so such a client still initializes. See the
+  `mcp-types` changelog.
 - `newServerRequestId :: IntMap a -> IO Int` in `MCP.Server.Common`: draws
   the id of a server-to-client request (see Fixed).
 
@@ -146,6 +148,28 @@
   is removed; it held the counter the ids of server-to-client requests came
   from, and has no use now that they are random (see Fixed). `mcp` now
   depends on `entropy`.
+- **Breaking, at run time only**: four records gained fields in this
+  release: `ProcessHandlers` (`fallbackHandler`), `MCPServerState`
+  (`mcp_origin_validator`, `mcp_request_context`) and `ServerCapabilities`
+  (`extensions`, from `mcp-types`). Code that builds one of them with record
+  syntax and leaves the new field out still compiles (GHC only warns, with
+  `-Wmissing-fields`); the field is then an error that is thrown when it is
+  read:
+  - `fallbackHandler`: `processMethod` reads it before it routes anything, so
+    **every** request fails, `initialize` and `ping` included (on stdio,
+    every request that passes the initialization gate).
+  - `mcp_origin_validator`: both HTTP transports read it first, so every
+    HTTP request fails; stdio does not read it.
+  - `extensions` of `ServerCapabilities`: read when the `initialize` result
+    is encoded, so every `initialize` fails, and a stdio client can never
+    initialize; other requests are unaffected.
+  - `mcp_request_context`: the transports set it before each handler and
+    put the previous value back afterwards without reading it, so nothing
+    fails unless the application reads the field outside a request.
+
+  Build these values from `defaultProcessHandlers` (or `withToolHandlers`)
+  and `initMCPServerState` with record updates, which give every new field
+  its default, and treat `-Wmissing-fields` as an error.
 
 ### Fixed
 - **Security**: server-to-client requests (`ProcessClientInput`) were
@@ -227,15 +251,26 @@
   `Right result` for a result and `Left errorInfo` for a client error.
 - `ServerCapabilities` has a new field, `extensions`. Code that builds it
   with record syntax adds `extensions = Nothing` (the JSON sent to clients is
-  then unchanged); positional construction takes one more argument.
+  then unchanged); without it, it compiles with a `-Wmissing-fields`
+  warning and every `initialize` fails at run time. Positional construction
+  takes one more argument.
 - `ProcessHandlers` has a new field, `fallbackHandler`. Code that starts from
   `defaultProcessHandlers` (or `withToolHandlers`) and sets fields with record
-  updates keeps compiling; code that applies the `ProcessHandlers`
-  constructor positionally passes one more argument (`Nothing`).
+  updates keeps compiling and working; code that applies the
+  `ProcessHandlers` constructor positionally passes one more argument
+  (`Nothing`). Code that builds `ProcessHandlers { ... }` in record syntax
+  with only the ten earlier fields still compiles, with nothing but a
+  `-Wmissing-fields` warning, and then fails on **every** request, because
+  `processMethod` reads `fallbackHandler` before routing anything: add
+  `fallbackHandler = Nothing`, or better, build the record as
+  `defaultProcessHandlers { ... }` so that fields added later get their
+  defaults too.
 - `MCPServerState` has a new field, `mcp_request_context`.
   `initMCPServerState` keeps its arguments and sets it to `Nothing`; record
   updates keep compiling. Code that builds `MCPServerState` with record
-  syntax adds `mcp_request_context = Nothing`.
+  syntax adds `mcp_request_context = Nothing` (and `mcp_origin_validator`,
+  whose absence makes every HTTP request fail at run time); building from
+  `initMCPServerState` avoids both.
 - Code that builds `MCPServerState` with record syntax must drop
   `mcp_pending_responses_next = ...`, and code that applies the constructor
   positionally must pass one argument fewer; `initMCPServerState` is
