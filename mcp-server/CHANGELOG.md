@@ -59,6 +59,8 @@
 - `ServerCapabilities` and `ClientCapabilities` (from `mcp-types`) have an
   `extensions` map for MCP extensions (revision `2026-07-28`), omitted from
   the JSON when `Nothing`; see the `mcp-types` changelog.
+- `newServerRequestId :: IntMap a -> IO Int` in `MCP.Server.Common`: draws
+  the id of a server-to-client request (see Fixed).
 
 ### Changed
 - **Breaking**: the authentication scheme of the authenticated HTTP transport
@@ -66,8 +68,12 @@
   `Auth MCPAuth MCPHandlerUser`, where `MCPAuth :: [Type]` is a new open type
   family exported from `MCP.Server.Common` (and `MCP.Server`). The library
   provides no instance, so any scheme with a `servant-auth-server` `IsAuth`
-  instance can be plugged in (for example an opaque-token lookup). The
-  READMEs, haddocks and package description document the new requirement.
+  instance can be plugged in (for example an opaque-token lookup). Whatever
+  the scheme, `servant-auth-server`'s `Auth` combinator still requires a
+  `CookieSettings` and a `JWTSettings` in the Servant context and a `ToJWT`
+  instance for `MCPHandlerUser` (a dummy one when no JWT scheme is used); a
+  custom scheme adds the context entries its `AuthArgs` name. The READMEs,
+  haddocks and package description document the new requirement.
 - **Breaking**: both HTTP transports are now a Servant `Raw` endpoint at
   `/mcp` that hands every request to one core,
   `MCP.Server.HTTP.Internal.handleMCPHTTPRequest`. The core receives the
@@ -136,8 +142,25 @@
   still decides when `mcp_handler_init` runs. The stdio transport, where one
   process serves one client, keeps the gate. `processMethod`'s signature is
   unchanged; its haddock describes how each transport passes the flag.
+- **Breaking**: the `mcp_pending_responses_next` field of `MCPServerState`
+  is removed; it held the counter the ids of server-to-client requests came
+  from, and has no use now that they are random (see Fixed). `mcp` now
+  depends on `entropy`.
 
 ### Fixed
+- **Security**: server-to-client requests (`ProcessClientInput`) were
+  numbered by a counter starting at 0, and on the HTTP transports an answer
+  is matched to the waiting request by its id alone. On the authenticated
+  transport any user with a valid token could therefore answer, or cancel
+  with an error, another user's pending request by guessing a small id (and
+  learn from `202` versus `400` which ids were pending). The id of every
+  server-to-client request, on HTTP and stdio, is now drawn by
+  `newServerRequestId` from the operating system's cryptographically secure
+  random source (the `entropy` package), uniformly from the non-negative
+  integers below `2^53` (exact in every JSON client), and drawn again if it
+  collides with a pending one. The id is the capability: there is still no
+  check of who answers, so anyone who learns a pending id (from the stream,
+  or a proxy or log that records it) can answer that request.
 - `withToolHandlers` answers a `tools/call` for an unknown tool name with
   JSON-RPC error `-32602` (invalid params), as the `2025-06-18` specification
   shows, instead of `-32601` (method not found). The message text
@@ -170,6 +193,11 @@
   Without it, `serveWithContext (Proxy @MCPAPI) ...` fails to compile with
   `No instance for 'AreAuths MCPAuth ...'`. Applications that only use the
   stdio transport or `simpleHttpApp` need no instance.
+- Applications that switch to a custom scheme keep `CookieSettings` and
+  `JWTSettings` in the context and keep a `ToJWT` instance for the user
+  type; it can be `encodeJWT _ = emptyClaimsSet`. Dropping either setting
+  fails with `No instance for 'HasContextEntry ... JWTSettings'` (or
+  `... CookieSettings`), dropping the instance with `No instance for 'ToJWT ...'`.
 - Code that only serves `MCPAPI` with `serveWithContext` or
   `hoistServerWithContext ... (mcpAPI state)`, or calls `simpleHttpApp`,
   compiles unchanged. Code that called `handleMCPEvents` or
@@ -208,6 +236,11 @@
   `initMCPServerState` keeps its arguments and sets it to `Nothing`; record
   updates keep compiling. Code that builds `MCPServerState` with record
   syntax adds `mcp_request_context = Nothing`.
+- Code that builds `MCPServerState` with record syntax must drop
+  `mcp_pending_responses_next = ...`, and code that applies the constructor
+  positionally must pass one argument fewer; `initMCPServerState` is
+  unaffected. Clients must not assume that the ids of server-to-client
+  requests are small or sequential.
 
 ## 0.3.2.0
 

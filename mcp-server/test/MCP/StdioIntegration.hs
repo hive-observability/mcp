@@ -19,6 +19,7 @@ module MCP.StdioIntegration where
 
 import Control.Concurrent (forkIO, killThread, threadDelay)
 import Control.Exception (bracket)
+import Control.Monad (forM_)
 import Data.Aeson (FromJSON, toJSON)
 import Data.Aeson qualified as Aeson
 import Data.ByteString.Char8 qualified as BS
@@ -79,7 +80,6 @@ createStdioServerState =
         , mcp_request_context = Nothing
         , mcp_log_level = Nothing
         , mcp_pending_responses = mempty
-        , mcp_pending_responses_next = 1
         , mcp_server_capabilities =
             ServerCapabilities
                 { logging = Just LoggingCapability
@@ -391,3 +391,26 @@ clientInputSpec = describe "Client Input" $ do
             rid `shouldBe` toRequestId (5 :: Int)
             err_info `shouldBe` clientInputErrorInfo "elicitation/create" client_err
             code err_info `shouldBe` iNTERNAL_ERROR
+
+    it "draws random ids below 2^53 for consecutive server-to-client requests" $
+        withStdioServerState ask_state $ \(h_read, h_write) -> do
+            initializeServer h_read h_write
+            ids <- mapM (askOnce h_read h_write) [6, 7, 8]
+            forM_ ids $ \i -> i `shouldSatisfy` (\x -> x >= 0 && x < 2 ^ (53 :: Int))
+            zipWith (-) (drop 1 ids) ids `shouldSatisfy` all (`notElem` [0, 1])
+            ids `shouldSatisfy` any (>= 2 ^ (32 :: Int))
+  where
+    -- Send a tools/call, answer its server-to-client request, return that
+    -- request's id.
+    askOnce h_read h_write n = do
+        sendMsg h_write (toJSON $ createCallToolRequest n "ask" [])
+        server_req <- BS.hGetLine h_read
+        JSONRPCRequest _ server_req_id _ _ <-
+            either fail pure (Aeson.eitherDecodeStrict' server_req)
+        sendMsg h_write (JSONRPCResponse rPC_VERSION server_req_id (Aeson.object []))
+        JSONRPCResponse _ rid _ <- recvResponse h_read
+        rid `shouldBe` toRequestId n
+        let RequestId raw_id = server_req_id
+        case Aeson.fromJSON raw_id of
+            Aeson.Success (i :: Integer) -> pure i
+            Aeson.Error e -> fail ("expected an integer server request id: " <> e)

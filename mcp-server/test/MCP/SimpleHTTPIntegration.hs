@@ -86,7 +86,6 @@ createSimpleHTTPTestState = do
             , mcp_request_context = Nothing
             , mcp_log_level = Just Info
             , mcp_pending_responses = IM.empty
-            , mcp_pending_responses_next = 1
             , mcp_server_capabilities = server_caps
             , mcp_implementation = impl
             , mcp_instructions = Nothing
